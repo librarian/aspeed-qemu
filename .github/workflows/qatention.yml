@@ -1,7 +1,7 @@
 name: QATENtion emulators
 on:
   push:
-    branches: [qatention]
+    branches: [master, qatention]
   workflow_dispatch:
 
 permissions:

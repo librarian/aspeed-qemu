@@ -42,7 +42,7 @@ def scale(ppm):
 def publish(stream, work, output):
     capture = work / "screen.ppm"
     command(stream, "screendump", filename=str(capture))
-    raw = work / "frame.rgb"
+    raw = work / "pending.rgb"
     raw.write_bytes(scale(capture.read_bytes()))
     raw.replace(output)
 

@@ -12,6 +12,7 @@
 #include "hw/arm/aspeed_soc.h"
 #include "hw/i2c/smbus_eeprom.h"
 #include "hw/sensor/tmp105.h"
+#include "aspeed_lab_video.h"
 
 /* AST2600 evb hardware value */
 #define AST2600_EVB_HW_STRAP1 0x000000C0
@@ -36,6 +37,7 @@ static void aspeed_machine_ast2600_evb_class_init(ObjectClass *oc,
     MachineClass *mc = MACHINE_CLASS(oc);
     AspeedMachineClass *amc = ASPEED_MACHINE_CLASS(oc);
 
+    aspeed_lab_video_class_init(oc);
     mc->desc       = "Aspeed AST2600 EVB (Cortex-A7)";
     amc->soc_name  = "ast2600-a3";
     amc->hw_strap1 = AST2600_EVB_HW_STRAP1;
@@ -56,6 +58,7 @@ static const TypeInfo aspeed_ast2600_evb_types[] = {
     {
         .name          = MACHINE_TYPE_NAME("ast2600-evb"),
         .parent        = TYPE_ASPEED_MACHINE,
+        .instance_size = sizeof(AspeedLabMachine),
         .class_init    = aspeed_machine_ast2600_evb_class_init,
     }
 };

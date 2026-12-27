@@ -23,6 +23,14 @@ RESET = 1 << 3   # E3, active low
 class Buttons:
     """Decode X10 4.07 pulses. The first power press can start low."""
 
+    power_good = "gpioC0"
+    # X10 holds E2 for 4s for ACPI and 6s for forced off.
+    force_seconds = 5
+
+    @staticmethod
+    def read(gpio):
+        return command(gpio, "qom-get", path=GPIO, property="gpio-set[1]")
+
     def __init__(self):
         self.last = None
         self.pressed = None
@@ -42,8 +50,7 @@ class Buttons:
                 if start is None or not self.started_on:
                     return "on"
             elif start is not None and self.started_on:
-                # Firmware holds E2 for 4s for ACPI and 6s for forced off.
-                return "off" if now - start >= 5 else "acpi"
+                return "off" if now - start >= self.force_seconds else "acpi"
         if powered and previous & RESET and not pins & RESET:
             return "reset"
         return None
@@ -67,9 +74,11 @@ def blank(work):
     raw.replace(work / "frame.rgb")
 
 
-def computer(binaries, accel, boot, media):
+def computer(binaries, accel, boot, media=False, *, ports=None, vga="ast2400"):
+    if ports is None:
+        ports = ["hid", "cdrom"] if media else ["hid"]
     devices = ["-device", "qemu-xhci,id=xh"]
-    for name in (["hid", "cdrom"] if media else ["hid"]):
+    for name in ports:
         devices += [
             "-chardev", f"socket,id={name},path={name}.sock,reconnect-ms=500",
             "-device", f"usb-redir,chardev={name},bus=xh.0",
@@ -77,7 +86,7 @@ def computer(binaries, accel, boot, media):
     return [
         binaries / "qemu-system-x86_64", "-M", "pc", "-accel", accel,
         "-m", "512", "-display", "none", "-nic", "none", "-vga", "none",
-        "-device", "ast2400-vga,vgamem_mb=8",
+        "-device", f"{vga}-vga,vgamem_mb=8",
         "-qmp", "unix:pc.qmp,server=on,wait=off",
         *devices, *boot,
     ]
@@ -100,14 +109,15 @@ def board(work, binaries, image, accel, boot, media=False):
 
 
 @contextmanager
-def power_link(work, gpio, args, clock=time.monotonic):
+def power_link(work, gpio, args, clock=time.monotonic, *, buttons=None):
     with ExitStack() as pc:
-        buttons = Buttons()
+        if buttons is None:
+            buttons = Buttons()
         host = monitor = None
         frame = 0
 
         def power_good(level):
-            command(gpio, "qom-set", path=GPIO, property="gpioC0", value=level)
+            command(gpio, "qom-set", path=GPIO, property=buttons.power_good, value=level)
             print("Host on" if level else "Host off", flush=True)
 
         def stop():
@@ -121,7 +131,7 @@ def power_link(work, gpio, args, clock=time.monotonic):
             nonlocal host, monitor, frame
             if host and host.poll() is not None:
                 stop()
-            pins = command(gpio, "qom-get", path=GPIO, property="gpio-set[1]")
+            pins = buttons.read(gpio)
             now = clock()
             action = buttons.sample(pins, host is not None, now)
             if action == "on":

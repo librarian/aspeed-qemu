@@ -11,13 +11,15 @@ import sys
 import tempfile
 import time
 
+from asus import enable_dhcp
+from asus_io import AsusButtons, PORTS
 from bridge import scale
-from power import BUTTON, RESET, Buttons, connect, power_link
-from x10 import usb_devices
+from power import BUTTON, RESET, Buttons, computer, connect, power_link
+from x10 import export_ports, usb_devices
 
 
 @contextmanager
-def qtest(binary, *args, pass_fds=(), qmp=None):
+def qtest(binary, *args, pass_fds=(), qmp=None, irqs=None):
     if qmp:
         args += ("-qmp", f"unix:{qmp},server=on,wait=off")
     with subprocess.Popen([binary, "-accel", "qtest", "-display", "none",
@@ -28,6 +30,9 @@ def qtest(binary, *args, pass_fds=(), qmp=None):
         def execute(cmd):
             print(cmd, file=vm.stdin, flush=True)
             result = vm.stdout.readline().strip().split()
+            while irqs is not None and result and result[0] == "IRQ":
+                irqs.append((result[1], int(result[2])))
+                result = vm.stdout.readline().strip().split()
             assert result and result[0] == "OK", (cmd, result)
             if len(result) > 1:
                 return int(result[1], 0)
@@ -72,6 +77,51 @@ def pci(binary, model, revision):
             cmd("writew 0xf00003d4 0x37af")
             assert cmd("inb 0xc055") == 0x37
     print("PASS", model, "PCI and register access")
+
+
+def asus(binary, work):
+    with qtest(binary, "-M", "ast2600-evb", "-nic", "none",
+               qmp=work / "asus.qmp") as (cmd, stream):
+        assert cmd("readl 0x1e780800") & (1 << 28) == 0
+        enable_dhcp(stream)
+        assert cmd("readl 0x1e780800") & (1 << 28)
+        assert cmd("readl 0x1e70035c") == 0  # stock EVB
+
+    source = work / "asus.rgb"
+    source.write_bytes(b"\0\xff\0" * (640 * 480))
+    irqs = []
+    with qtest(binary, "-M", f"ast2600-evb,video-source={source}",
+               "-nic", "none", irqs=irqs) as cmd:
+        cmd("irq_intercept_in /machine/soc/a7mpcore")
+        cmd("writel 0x1e700304 0x1b")
+        cmd("writel 0x1e700004 1")
+        cmd("clock_step 2000000")
+        assert cmd("readl 0x1e700308") == 16
+        cmd("writel 0x1e700308 16")
+        assert irqs == [("raise", 7), ("lower", 7)], irqs
+        # AMI uses physical addresses and does not program VE_MEM_START/END.
+        cmd("writel 0x1e700030 0x028001e0")
+        cmd("writel 0x1e700034 0x028001e0")
+        cmd("writel 0x1e700058 0x1f")
+        cmd("writel 0x1e700060 0x3dc92502")
+
+        def capture(address):
+            cmd(f"writel 0x1e700054 {address:#x}")
+            cmd("writel 0x1e700004 0x500a1")
+            cmd("writel 0x1e700004 0x500b3")
+            cmd("clock_step 40000000")
+            assert cmd("readl 0x1e700308") == 10
+            cmd("writel 0x1e700308 10")
+            return cmd("readl 0x1e700070")
+
+        assert capture(0xb2384000)
+        green = cmd("read 0xb2384000 32")
+        source.write_bytes(b"\0\0\xff" * (640 * 480))
+        assert capture(0xb2384000)
+        assert green and green != cmd("read 0xb2384000 32")
+        for invalid in [0x32384000, 0x7ffffffc, 0xbffffffc, 0xfffffffc]:
+            assert not capture(invalid)
+    print("PASS AST2600 DHCP jumper, IRQ, capture, frame change and DMA limits")
 
 
 def video(binary, work):
@@ -199,6 +249,52 @@ def power(build, work):
     print("PASS AST2400 power button, reset, forced off, restart and C0")
 
 
+def asus_board(build, work):
+    devices = export_ports([(work / (name + ".sock"), name, port)
+                            for name, port in PORTS.items()])
+    host = computer(build, "tcg", [], ports=PORTS, vga="ast2600")
+    with qtest(build / "qemu-system-arm", "-M", "ast2600-evb", "-nic", "none",
+               *devices, qmp=work / "io.qmp") as (cmd, gpio):
+        # V4 and I3 are active-low outputs, V6 is host power good.
+        cmd("writel 0x1e78008c 0x1000")
+        cmd("writel 0x1e780074 8")
+        cmd("writel 0x1e780088 0x1000")
+        cmd("writel 0x1e780070 8")
+        cmd("writel 0x1e6a0000 1")
+        now = 0
+        with power_link(work, gpio, host, lambda: now,
+                        buttons=AsusButtons()) as tick:
+            def press(level):
+                cmd(f"writel 0x1e780088 {level}")
+                pid = tick()
+                assert bool(cmd("readl 0x1e780088") & 0x4000) == bool(pid)
+                return pid
+
+            assert not press(0)
+            first = press(0x1000)
+            assert first
+            for _ in range(100):
+                cmd("clock_step 1000000")
+                if cmd("readl 0x1e6a000c") & 0x40:
+                    break
+                time.sleep(0.01)
+            else:
+                raise RuntimeError("Missing AST2600 USB hub reset")
+            cmd("writel 0x1e780070 0")
+            assert tick() == first
+            cmd("writel 0x1e780070 8")
+            assert tick() == first
+            assert press(0) == first
+            now += 1
+            assert press(0x1000) == first
+            assert press(0) == first
+            now += 8
+            assert not press(0x1000)
+            assert not press(0)
+            assert press(0x1000)
+    print("PASS AST2600 USB hub, power button, reset, forced off and V6")
+
+
 def usb(build, work):
     path = work / "hid.sock"
     media = work / "media.sock"
@@ -229,10 +325,12 @@ def main():
     for model, rev in (("ast2400", 0x30), ("ast2600", 0x52), ("ast2700", 0x72)):
         pci(build / "qemu-system-x86_64", model, rev)
     with tempfile.TemporaryDirectory() as work:
+        asus(build / "qemu-system-arm", Path(work))
         ethernet(build / "qemu-system-arm")
         video(build / "qemu-system-arm", Path(work))
         usb(build, Path(work))
         power(build, Path(work))
+        asus_board(build, Path(work))
     rgb = scale(b"P6\n2 1\n255\n" + bytes.fromhex("ff00000000ff"))
     assert rgb == (b"\xff\0\0" * 320 + b"\0\0\xff" * 320) * 480
 

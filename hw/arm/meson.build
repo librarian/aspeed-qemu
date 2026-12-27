@@ -50,6 +50,7 @@ arm_common_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
   'aspeed_ast2400_quanta-q71l.c',
   'aspeed_ast2400_supermicrox11.c',
   'aspeed_ast2400_video.c',
+  'aspeed_lab_video.c',
   'aspeed_ast2500_evb.c',
   'aspeed_ast2500_g220a.c',
   'aspeed_ast2500_romulus.c',

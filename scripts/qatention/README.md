@@ -4,8 +4,8 @@ This branch is a Linux x86-64 test fork. The first six changes are
 [Jamin Lin's v2 series](https://patchew.org/QEMU/20260910014447.4110781-1-jamin._5Flin%40aspeedtech.com/).
 The USB model builds on the
 [sineferro USB patches](https://github.com/sineferro/qemu-build/tree/e5665d6a2b97554b070da6b5530803bf27b43951/patches).
-The AST2400 PCI variant, USB controller integration and Supermicro video
-path are local experiments. Keep the patch series separate when rebasing.
+The AST2400 PCI variant, USB controller integration and the Supermicro and
+ASUS video paths are local experiments. Keep the patch series separate when rebasing.
 Once QEMU ships equivalent host and BMC devices, rerun these tests before
 retiring the fork.
 
@@ -39,6 +39,99 @@ The ring tests cover 32-entry and 256-entry descriptor wraparound, bulk
 OUT buffers posted before DMA starts, and a transfer paused between two
 descriptors. The Ethernet test reuses a receive descriptor for a shorter
 packet, which previously gave the firmware an incorrect frame length.
+
+## Boot ASUS MegaRAC on the AST2600 EVB
+
+Use the [ASUS Pro WS W880-ACE SE BMC 2.2.7 package](https://www.asus.com/motherboards-components/motherboards/workstation/pro-ws-w880-ace-se/helpdesk_bios?model2Name=Pro-WS-W880-ACE-SE)
+in a trusted, disposable Linux lab. Keep the original ZIP private. The
+launcher verifies the published SHA-256, copies the 64 MiB SPI flash portion
+of the update into a private directory and boots a writable snapshot. It
+runs no vendor update utilities. The guest uses TCG, 1 GiB RAM and restricted
+user networking. QMP sets GPIO 18D4 high before the first instruction to
+keep the DHCP lease. A low pin forces the guest address to 10.10.10.10.
+
+From the fork root, set `ASUS` to the downloaded ZIP. For the extracted kit
+replace `scripts/qatention` with `qatention` and `build` with `bin`.
+
+```sh
+ASUS=/path/to/Z890-W880-ASUS-2.2.7.zip
+python3 scripts/qatention/asus.py build "$ASUS" --check
+```
+
+Allow several minutes for first boot. This checks the HTTPS homepage and
+AMI Redfish service root. Omit `--check` to stay up on
+`https://127.0.0.1:39443/` until Ctrl-C. Set `--port` to change the local
+port. Expect a factory certificate and mandatory password change. Use only
+disposable credentials. Supply `--source /path/to/frame.rgb` for video from
+an existing 640x480 RGB24 file, e.g. one updated atomically by `bridge.py`.
+
+### Verify QATENtion video through the ASUS firmware
+
+Set `QA` to a QATENtion checkout with `build/qatention-hardware-check`.
+This mode requires Python 3.13 or later, Linux user and network namespaces,
+iproute2 and, for the x86 boot sector, NASM.
+
+```sh
+python3 scripts/qatention/asus.py build "$ASUS" \
+    --hardware-check "$QA/build/qatention-hardware-check" \
+    --guest "$QA/tests/qemu_guest.asm"
+```
+
+The launcher creates a network namespace with only loopback, routes the
+factory certificate's IP (169.254.0.17) locally and uses the guest's
+certificate chain for this run only. It completes first-login setup with
+a random password inside the snapshot and passes credentials over stdin.
+It leaves the host network, trust store and original ZIP unchanged.
+
+The x86 PC uses AST2600 VGA and a simulated IPMI KCS controller. The test
+checks the host's green screen, sends Space over QMP, checks the blue screen
+and requires different refreshed frame hashes over two MegaRAC sessions.
+Each session checks protocol, resolution, refresh, video replay and logout.
+Omit `--guest` for a single session using a static frame or `--source`.
+The EVB lacks ASUS board-specific FRU and sensor data. Expect EEPROM
+warnings and randomized MAC addresses.
+
+### Run ASUS USB, media and power tests
+
+The ASUS I/O launcher wires MegaRAC to an initially powered-off PC with
+AST2600 VGA and xHCI. It uses the firmware's vHub ports 6 (keyboard),
+4 (mouse) and 2 (CD-ROM). USB Ethernet stays disconnected. GPIO V4 and I3
+are the active-low power and reset buttons. GPIO V6 returns power good.
+The bridge maps a short press to ACPI and a long hold to forced off.
+
+For the automatic test, use the same Python and namespace setup as the
+video test, a QATENtion source tree and its Qt build dependencies. Install
+xorriso, cpio, kmod and a static BusyBox. The x86-64 kernel must match
+the installed modules. Use `--release VERSION` for another installed kernel.
+Set `ASUS` and `QA` as above.
+
+```sh
+cmake -S scripts/qatention/usb-key -B build-key -DQATENTION_SOURCE="$QA"
+cmake --build build-key --target asus-client -j4
+python3 scripts/qatention/asus_io.py build "$ASUS" \
+    --client build-key/asus-client --kernel "/boot/vmlinuz-$(uname -r)" \
+    --busybox /bin/busybox
+```
+
+Add `--accel kvm` for a KVM host. The BMC always uses TCG. The client
+uses QATENtion's session and media APIs. A diskless Linux guest reports
+Space press and release, absolute mouse coordinates and left button
+events over serial. It mounts the virtual disc read-only, checks a fresh
+256 KiB payload and reports removal. The power sequence checks standby,
+boot, reset in the same VM, ACPI shutdown, forced off and restart. The
+test sends input through the firmware and checks the guest independently.
+
+For interactive use, supply a bootable raw disk instead of the test client.
+Both the disk and firmware run as temporary snapshots. The launcher
+forwards HTTPS to loopback, with the same factory certificate and initial
+setup as the web test. Power on the host from the ASUS console. After
+disconnecting a console while the PC is off, the firmware can spend tens
+of seconds releasing USB keys. Allow the previous session to finish
+logging out before reconnecting.
+
+```sh
+python3 scripts/qatention/asus_io.py build "$ASUS" --disk "$DISK" --accel kvm
+```
 
 ## Check the real Supermicro iKVM path
 
@@ -251,16 +344,17 @@ test in CI drives the AST2400 GPIO registers directly with a TCG PC.
 * The bridge takes QMP PPM snapshots, scales to 640x480 and publishes
   atomic RGB24 frames about ten times per second. It captures the visible
   console, including BIOS text. It retains the last frame if stopped.
-* Only `supermicrox11-bmc,video-source=PATH -m 128M` enables the video
-  registers at 0x1e700000, IRQ 7 and experimental high DRAM alias in
-  the low 64 MiB to 128 MiB window. Migration is blocked in this mode.
-  Those video extensions remain off by default.
+* The optional `video-source=PATH` machine property enables capture at
+  0x1e700000. The Supermicro X11 model requires `-m 128M` and uses VIC
+  IRQ 7 with a low alias for the upper 64 MiB. The AST2600 EVB uses GIC
+  SPI 7 and physical DRAM addresses. Both block migration in this mode
+  and keep the original stub when the property is absent.
 * The encoder emits full ASPEED DCT frames with approximate quantization,
   luma detail and averaged chroma. It omits hardware scaling, differential
   updates, HQ refinement, standard JPEG mode and precise hardware timing.
   Other firmware, resolutions and SoCs have not been validated.
-* USB input travels through the firmware, AST2400 virtual hub, usbredir
-  socket and x86 xHCI controller. Virtual media uses a second USB socket.
+* USB input travels through the firmware, the ASPEED virtual hub, usbredir
+  sockets and the x86 xHCI controller. Virtual media uses its own socket.
   The media test covers read-only ISO access. Writable storage, sensors
   and a shared host IPMI controller remain outside these tests.
   The firmware-free CI tests do not boot vendor firmware.

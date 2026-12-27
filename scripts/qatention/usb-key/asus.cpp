@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/* Exercise QATENtion's MegaRAC controls in the isolated ASUS lab. */
+#include "core/media.h"
+#include "core/session.h"
+
+#include <QCoreApplication>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSocketNotifier>
+#include <QSslConfiguration>
+#include <iostream>
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    std::string line;
+    QFile ca("chain.pem");
+    if (argc != 2 || !ca.open(QIODevice::ReadOnly) || !std::getline(std::cin, line)) {
+        return 1;
+    }
+    auto ssl = QSslConfiguration::defaultConfiguration();
+    ssl.addCaCertificates(QSslCertificate::fromDevice(&ca));
+    QSslConfiguration::setDefaultConfiguration(ssl);
+    auto auth = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+
+    aten::Media media;
+    aten::Session session;
+    bool connected = false;
+    int previous = -1;
+    QObject::connect(&session, &aten::Session::stateChanged, &app, [&] {
+        if (connected && !session.connected()) {
+            app.exit(1);
+        }
+        if (session.powerControls() && !session.atenControls()) {
+            connected = true;
+            int state = session.hostPower();
+            if (state != previous) {
+                previous = state;
+                std::cout << "state " << state << std::endl;
+            }
+        }
+    });
+    QObject::connect(&session, &aten::Session::powerResult, &app, [](const QString &msg) {
+        std::cout << msg.toStdString() << std::endl;
+    });
+    QObject::connect(&media, &aten::Media::changed, &app, [&] {
+        std::cout << "media " << media.status().toStdString() << std::endl;
+    });
+    QSocketNotifier input(0, QSocketNotifier::Read);
+    QObject::connect(&input, &QSocketNotifier::activated, &app, [&] {
+        if (!std::getline(std::cin, line)) {
+            app.quit();
+        } else if (!connected) {
+            app.exit(1);
+        } else if (line == "press" || line == "release") {
+            session.key(0x2c, line == "press");
+        } else if (line == "move" || line == "click" || line == "up") {
+            session.pointer(line == "move" ? 100 : 320, line == "move" ? 80 : 240,
+                            line == "click" ? 1 : 0);
+        } else if (line == "mount" && session.mediaControls()) {
+            session.mountMedia(media, "test.iso");
+        } else if (line == "unmount") {
+            media.unmount();
+        } else if (line.size() == 1 && line[0] >= '0' && line[0] <= '3') {
+            session.power(line[0] - '0');
+        } else {
+            app.exit(1);
+        }
+    });
+    session.open({
+        {"host", "169.254.0.17"}, {"webPort", QString(argv[1]).toInt()},
+        {"user", auth["username"].toString()}, {"password", auth["password"].toString()},
+        {"autoReconnect", false}, {"allowUntrusted", false},
+    });
+    int result = app.exec();
+    connected = false;
+    media.unmount();
+    session.close();
+    aten::Session::waitForShutdown({&session});
+    return result;
+}

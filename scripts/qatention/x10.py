@@ -38,11 +38,15 @@ def usb_devices(path=None, media=None):
         return []
     if path and media and path.resolve() == media.resolve():
         raise ValueError("Use separate sockets for HID and virtual media")
+    return export_ports([(path, "hid", 1), (media, "cdrom", 2)])
+
+
+def export_ports(ports):
     devices = [
         "-device", "usb-export-hc,id=ux",
         "-device", "aspeed.vhub-hub,vhub=/machine/soc/vhub,bus=ux.0,port=1",
     ]
-    for socket, name, port in [(path, "hid", 1), (media, "cdrom", 2)]:
+    for socket, name, port in ports:
         if socket is None:
             continue
         if socket.exists() or socket.is_symlink():

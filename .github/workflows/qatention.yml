@@ -31,7 +31,14 @@ jobs:
           mkdir -p kit/bin kit/share/qemu
           cp build/qemu-system-{arm,x86_64} kit/bin/
           cp pc-bios/{bios.bin,bios-256k.bin,vgabios-stdvga.bin,kvmvapic.bin,linuxboot_dma.bin} kit/share/qemu/
-          cp -r scripts/qatention kit/
+          mkdir kit/qatention
+          cp scripts/qatention/{*.py,README.md} kit/qatention/
+          timeout 60 python3 -B kit/qatention/test.py kit/bin
+          printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"quit"}' | \
+            timeout 10 kit/bin/qemu-system-x86_64 \
+            -M pc -accel tcg -nic none -vga none -device ast2400-vga \
+            -device ipmi-bmc-sim,id=bmc -device isa-ipmi-kcs,bmc=bmc \
+            -display none -qmp stdio -S
           cp COPYING pc-bios/README kit/
           git rev-parse HEAD >kit/REVISION
           tar -czf qatention-linux-x86_64.tar.gz -C kit .

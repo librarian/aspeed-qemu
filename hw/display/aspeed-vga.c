@@ -11,7 +11,8 @@
  *
  * - BAR 0: linear framebuffer (VRAM)
  * - BAR 1: SoC register window; the mirror of the legacy VGA I/O ports
- *   at offset 0x380 is the only implemented part
+ *   at offset 0x380 and the 2D engine at offset 0x8000
+ * - BAR 2: indexed I/O ports on AST2400
  * - legacy VGA I/O ports and the 0xa0000 memory window, so that a
  *   plain VGA BIOS keeps working before the ast driver takes over
  */
@@ -854,6 +855,12 @@ static void aspeed_vga_realize(PCIDevice *dev, Error **errp)
 
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_PREFETCH, &vga->vram);
     pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
+    if (ac->has_io_bar) {
+        /* Pre-AST2500 ast drivers use port I/O for the same register bank. */
+        memory_region_init_alias(&s->io_bar, OBJECT(dev), "aspeed-vga.io-bar",
+                                 &s->ioport, 0, ASPEED_VGA_IOPORT_SIZE);
+        pci_register_bar(dev, 2, PCI_BASE_ADDRESS_SPACE_IO, &s->io_bar);
+    }
 }
 
 static void aspeed_vga_exit(PCIDevice *dev)
@@ -903,6 +910,15 @@ static void aspeed_vga_class_init(ObjectClass *klass, const void *data)
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
 }
 
+static void ast2400_vga_class_init(ObjectClass *klass, const void *data)
+{
+    AspeedVGAClass *avc = ASPEED_VGA_CLASS(klass);
+
+    DEVICE_CLASS(klass)->desc = "ASPEED AST2400 VGA";
+    avc->revision = 0x30;
+    avc->has_io_bar = true;
+}
+
 static void ast2600_vga_class_init(ObjectClass *klass, const void *data)
 {
     AspeedVGAClass *avc = ASPEED_VGA_CLASS(klass);
@@ -931,6 +947,10 @@ static const TypeInfo aspeed_vga_types[] = {
             { INTERFACE_CONVENTIONAL_PCI_DEVICE },
             { },
         },
+    }, {
+        .name          = TYPE_AST2400_VGA,
+        .parent        = TYPE_ASPEED_VGA,
+        .class_init    = ast2400_vga_class_init,
     }, {
         .name          = TYPE_AST2600_VGA,
         .parent        = TYPE_ASPEED_VGA,

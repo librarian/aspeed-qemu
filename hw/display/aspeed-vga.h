@@ -15,6 +15,7 @@
 #include "vga_int.h"
 
 #define TYPE_ASPEED_VGA  "aspeed-vga"
+#define TYPE_AST2400_VGA "ast2400-vga"
 #define TYPE_AST2600_VGA "ast2600-vga"
 #define TYPE_AST2700_VGA "ast2700-vga"
 OBJECT_DECLARE_TYPE(AspeedVGAState, AspeedVGAClass, ASPEED_VGA)
@@ -39,6 +40,7 @@ struct AspeedVGAState {
     VGACommonState vga;
     MemoryRegion mmio;
     MemoryRegion ioport;
+    MemoryRegion io_bar;
     MemoryRegion g2d;
 
     uint32_t g2d_regs[ASPEED_VGA_G2D_NR_REGS];
@@ -56,6 +58,7 @@ struct AspeedVGAClass {
     PCIDeviceClass parent_class;
 
     uint8_t revision;
+    bool has_io_bar;
 };
 
 #endif /* HW_DISPLAY_ASPEED_VGA_H */

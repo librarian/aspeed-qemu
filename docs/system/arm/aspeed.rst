@@ -550,6 +550,7 @@ The display controller of the Aspeed SoCs is reached by the host as a PCI
 VGA endpoint, so it is modelled as a device to be plugged into whichever
 machine plays that host rather than as part of the BMC machines above:
 
+- ``ast2400-vga``          Aspeed AST2400 VGA with PCI I/O BAR 2
 - ``ast2600-vga``          Aspeed AST2600 VGA
 - ``ast2700-vga``          Aspeed AST2700 VGA
 

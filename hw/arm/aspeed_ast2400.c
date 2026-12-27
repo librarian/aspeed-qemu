@@ -66,6 +66,7 @@ static const hwaddr aspeed_soc_ast2500_memmap[] = {
     [ASPEED_DEV_SPI2]   = 0x1E631000,
     [ASPEED_DEV_EHCI1]  = 0x1E6A1000,
     [ASPEED_DEV_EHCI2]  = 0x1E6A3000,
+    [ASPEED_DEV_VHUB]   = 0x1E6A0000,
     [ASPEED_DEV_VIC]    = 0x1E6C0000,
     [ASPEED_DEV_SDMC]   = 0x1E6E0000,
     [ASPEED_DEV_SCU]    = 0x1E6E2000,
@@ -203,6 +204,13 @@ static void aspeed_ast2400_soc_init(Object *obj)
                                 TYPE_PLATFORM_EHCI);
     }
 
+    if (ASPEED_IS_AST2500(sc->silicon_rev)) {
+        object_initialize_child(obj, "vhub", &a->vhub,
+                                TYPE_ASPEED_VHUB_AST2500);
+        object_initialize_child(obj, "ehci1-vhub-orgate",
+                                &a->ehci1_vhub_orgate, TYPE_OR_IRQ);
+    }
+
     snprintf(typename, sizeof(typename), "aspeed.sdmc-%s", socname);
     object_initialize_child(obj, "sdmc", &s->sdmc, typename);
     object_property_add_alias(obj, "ram-size", OBJECT(&s->sdmc),
@@ -251,6 +259,7 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
     Aspeed2400SoCState *a = ASPEED2400_SOC(dev);
     AspeedSoCState *s = ASPEED_SOC(dev);
     AspeedSoCClass *sc = ASPEED_SOC_GET_CLASS(s);
+    bool vhub = ASPEED_IS_AST2500(sc->silicon_rev);
     g_autofree char *sram_name = NULL;
     int uart;
 
@@ -390,6 +399,15 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
                         ASPEED_SMC_GET_CLASS(&s->spi[i])->flash_window_base);
     }
 
+    /* On the AST2500, EHCI1 and the USB virtual hub share one IRQ line */
+    if (vhub) {
+        object_property_set_int(OBJECT(&a->ehci1_vhub_orgate), "num-lines", 2,
+                                &error_abort);
+        qdev_realize(DEVICE(&a->ehci1_vhub_orgate), NULL, &error_abort);
+        qdev_connect_gpio_out(DEVICE(&a->ehci1_vhub_orgate), 0,
+                              aspeed_soc_ast2400_get_irq(s, ASPEED_DEV_EHCI1));
+    }
+
     /* EHCI */
     for (i = 0; i < sc->ehcis_num; i++) {
         if (!sysbus_realize(SYS_BUS_DEVICE(&s->ehci[i]), errp)) {
@@ -397,9 +415,22 @@ static void aspeed_ast2400_soc_realize(DeviceState *dev, Error **errp)
         }
         aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&s->ehci[i]), 0,
                         sc->memmap[ASPEED_DEV_EHCI1 + i]);
-        sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci[i]), 0,
-                           aspeed_soc_ast2400_get_irq(s,
-                                                      ASPEED_DEV_EHCI1 + i));
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci[i]), 0, vhub && !i ?
+                           qdev_get_gpio_in(DEVICE(&a->ehci1_vhub_orgate), 0) :
+                           aspeed_soc_ast2400_get_irq(s, ASPEED_DEV_EHCI1 + i));
+    }
+
+    /* USB virtual hub */
+    if (vhub) {
+        object_property_set_link(OBJECT(&a->vhub), "dram", OBJECT(s->dram_mr),
+                                 &error_abort);
+        if (!sysbus_realize(SYS_BUS_DEVICE(&a->vhub), errp)) {
+            return;
+        }
+        aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&a->vhub), 0,
+                        sc->memmap[ASPEED_DEV_VHUB]);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&a->vhub), 0,
+                           qdev_get_gpio_in(DEVICE(&a->ehci1_vhub_orgate), 1));
     }
 
     /* SDMC - SDRAM Memory Controller */

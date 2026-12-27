@@ -33,6 +33,7 @@ static const hwaddr aspeed_soc_ast2600_memmap[] = {
     [ASPEED_DEV_EHCI1]     = 0x1E6A1000,
     [ASPEED_DEV_UDC]       = 0x1E6A2000,
     [ASPEED_DEV_EHCI2]     = 0x1E6A3000,
+    [ASPEED_DEV_VHUB]      = 0x1E6A0000,
     [ASPEED_DEV_MII1]      = 0x1E650000,
     [ASPEED_DEV_MII2]      = 0x1E650008,
     [ASPEED_DEV_MII3]      = 0x1E650010,
@@ -227,6 +228,9 @@ static void aspeed_soc_ast2600_init(Object *obj)
 
     object_initialize_child(obj, "udc", &a->udc, TYPE_ASPEED_UDC);
     object_initialize_child(obj, "ehci2-udc-orgate", &a->ehci2_udc_orgate,
+                            TYPE_OR_IRQ);
+    object_initialize_child(obj, "vhub", &a->vhub, TYPE_ASPEED_VHUB_AST2600);
+    object_initialize_child(obj, "ehci1-vhub-orgate", &a->ehci1_vhub_orgate,
                             TYPE_OR_IRQ);
 
     snprintf(typename, sizeof(typename), "aspeed.sdmc-%s", socname);
@@ -575,6 +579,13 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
     qdev_connect_gpio_out(DEVICE(&a->ehci2_udc_orgate), 0,
                           aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_EHCI2));
 
+    /* EHCI1 and the USB virtual hub share one interrupt line */
+    object_property_set_int(OBJECT(&a->ehci1_vhub_orgate), "num-lines", 2,
+                            &error_abort);
+    qdev_realize(DEVICE(&a->ehci1_vhub_orgate), NULL, &error_abort);
+    qdev_connect_gpio_out(DEVICE(&a->ehci1_vhub_orgate), 0,
+                          aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_EHCI1));
+
     /* EHCI */
     for (i = 0; i < sc->ehcis_num; i++) {
         if (!sysbus_realize(SYS_BUS_DEVICE(&s->ehci[i]), errp)) {
@@ -584,11 +595,11 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
                         sc->memmap[ASPEED_DEV_EHCI1 + i]);
     }
     /*
-     * EHCI1 has its own IRQ; EHCI2 shares the UDC's IRQ, so route it through
-     * the OR gate.
+     * EHCI1 shares the virtual hub's IRQ and EHCI2 the UDC's, so route both
+     * through their OR gates.
      */
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci[0]), 0,
-                       aspeed_soc_ast2600_get_irq(s, ASPEED_DEV_EHCI1));
+                       qdev_get_gpio_in(DEVICE(&a->ehci1_vhub_orgate), 0));
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci[1]), 0,
                        qdev_get_gpio_in(DEVICE(&a->ehci2_udc_orgate), 0));
 
@@ -602,6 +613,17 @@ static void aspeed_soc_ast2600_realize(DeviceState *dev, Error **errp)
                     sc->memmap[ASPEED_DEV_UDC]);
     sysbus_connect_irq(SYS_BUS_DEVICE(&a->udc), 0,
                        qdev_get_gpio_in(DEVICE(&a->ehci2_udc_orgate), 1));
+
+    /* USB virtual hub */
+    object_property_set_link(OBJECT(&a->vhub), "dram", OBJECT(s->dram_mr),
+                             &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&a->vhub), errp)) {
+        return;
+    }
+    aspeed_mmio_map(s->memory, SYS_BUS_DEVICE(&a->vhub), 0,
+                    sc->memmap[ASPEED_DEV_VHUB]);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&a->vhub), 0,
+                       qdev_get_gpio_in(DEVICE(&a->ehci1_vhub_orgate), 1));
 
     /* SDMC - SDRAM Memory Controller */
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->sdmc), errp)) {

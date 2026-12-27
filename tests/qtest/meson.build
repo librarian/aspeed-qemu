@@ -236,6 +236,7 @@ qtests_npcm8xx = \
 qtests_aspeed = \
   ['aspeed-acry-test',
    'aspeed_gpio-test',
+   'aspeed-vhub-test',
    'aspeed_hace-test',
    'aspeed-sbc-test',
    'aspeed_scu-test',
@@ -266,7 +267,12 @@ qtests_arm = \
   (config_all_devices.has_key('CONFIG_CMSDK_APB_TIMER') ? ['cmsdk-apb-timer-test'] : []) + \
   (config_all_devices.has_key('CONFIG_STELLARIS') or
    config_all_devices.has_key('CONFIG_MPS2') ? ['cmsdk-apb-watchdog-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
+   config_all_devices.has_key('CONFIG_USB_EXPORT') and
+   usbredir.found() and host_os != 'windows' ? ['usb-export-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ASPEED_SOC') ? qtests_aspeed : []) + \
+  (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
+   config_all_devices.has_key('CONFIG_USB_NETWORK') ? ['usb-net-test'] : []) + \
   (config_all_devices.has_key('CONFIG_NPCM7XX') ? qtests_npcm7xx : []) + \
   (config_all_devices.has_key('CONFIG_ZYNQ') ? ['xilinx-zynq-sdhci-test'] : []) + \
   (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
@@ -295,6 +301,9 @@ qtests_aarch64 = \
     ['bcm2838-genet-test'] : []) + \
   (config_all_accel.has_key('CONFIG_TCG') and                                            \
    config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test', 'tpm-tis-i2c-swtpm-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ASPEED_SOC') and
+   config_all_devices.has_key('CONFIG_USB_EXPORT') and
+   usbredir.found() and host_os != 'windows' ? ['usb-export-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ASPEED_SOC') ? qtests_aspeed64 : []) + \
   (config_all_devices.has_key('CONFIG_NPCM8XX') ? qtests_npcm8xx : []) + \
   (config_all_devices.has_key('CONFIG_EXYNOS4') ? qtests_exynos4210 : []) + \

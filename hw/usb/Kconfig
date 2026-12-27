@@ -154,3 +154,12 @@ config USB_CHIPIDEA
 config ASPEED_UDC
     bool
     select USB
+
+config ASPEED_VHUB
+    bool
+    select USB
+
+config USB_EXPORT
+    bool
+    default y
+    depends on USB

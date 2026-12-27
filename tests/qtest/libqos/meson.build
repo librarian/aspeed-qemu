@@ -24,6 +24,7 @@ libqos_srcs = files(
 
         # usb
         'usb.c',
+        'ehci-mini.c',
 
         # qgraph devices:
         'e1000e.c',

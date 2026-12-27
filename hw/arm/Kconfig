@@ -548,6 +548,7 @@ config ASPEED_SOC
     imply PCI_DEVICES
     imply E1000E_PCI_EXPRESS
     select ASPEED_UDC
+    select ASPEED_VHUB
     select DS1338
     select FTGMAC100
     select I2C

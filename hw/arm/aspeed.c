@@ -17,6 +17,7 @@
 #include "hw/block/flash.h"
 #include "hw/gpio/pca9552.h"
 #include "hw/gpio/pca9554.h"
+#include "hw/usb/export.h"
 #include "system/block-backend.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
@@ -411,6 +412,7 @@ static void aspeed_machine_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_id = "ram";
     amc->macs_mask = ASPEED_MAC0_ON;
     amc->uart_default = ASPEED_DEV_UART5;
+    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_USB_EXPORT_HC);
 
     aspeed_machine_class_props_init(oc);
 }

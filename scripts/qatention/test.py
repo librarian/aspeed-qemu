@@ -4,6 +4,8 @@
 
 from contextlib import contextmanager
 from pathlib import Path
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,11 +16,12 @@ from x10 import usb_devices
 
 
 @contextmanager
-def qtest(binary, *args):
+def qtest(binary, *args, pass_fds=()):
     with subprocess.Popen([binary, "-accel", "qtest", "-display", "none",
                            "-nodefaults", "-qtest", "stdio", "-qtest-log",
                            "/dev/null", *args], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, text=True) as vm:
+                          stdout=subprocess.PIPE, text=True,
+                          pass_fds=pass_fds) as vm:
         def execute(cmd):
             print(cmd, file=vm.stdin, flush=True)
             result = vm.stdout.readline().strip().split()
@@ -123,6 +126,29 @@ def video(binary, work):
     print("PASS AST2400 mode, IRQ, capture, frame change and DMA limits")
 
 
+def ethernet(binary):
+    # Reuse a single receive descriptor, leaving the old byte count in place.
+    sender, nic = socket.socketpair()
+    with sender, nic, qtest(binary, "-M", "supermicrox11-bmc",
+                            "-nic", f"socket,fd={nic.fileno()}",
+                            pass_fds=(nic.fileno(),)) as cmd:
+        cmd("writel 0x40001000 0x40000000")  # End of ring
+        cmd("writel 0x4000100c 0x40002000")
+        cmd("writel 0x1e660024 0x40001000")
+        cmd("writel 0x1e660050 0x400a")  # Receive all frames
+        for size in (1514, 60):
+            sender.sendall(struct.pack(">I", size) + bytes(size))
+            for _ in range(100):
+                status = cmd("readl 0x40001000")
+                if status & 0x80000000:
+                    break
+                time.sleep(0.01)
+            assert status & 0x80000000
+            assert status & 0x3fff == size + 4  # Includes Ethernet CRC
+            cmd(f"writel 0x40001000 {status & 0x7fffffff:#x}")
+    print("PASS AST2400 recycled Ethernet buffer length")
+
+
 def usb(build, work):
     path = work / "hid.sock"
     with qtest(build / "qemu-system-arm", "-M", "supermicrox11-bmc",
@@ -150,6 +176,7 @@ def main():
     for model, rev in (("ast2400", 0x30), ("ast2600", 0x52), ("ast2700", 0x72)):
         pci(build / "qemu-system-x86_64", model, rev)
     with tempfile.TemporaryDirectory() as work:
+        ethernet(build / "qemu-system-arm")
         video(build / "qemu-system-arm", Path(work))
         usb(build, Path(work))
     rgb = scale(b"P6\n2 1\n255\n" + bytes.fromhex("ff00000000ff"))

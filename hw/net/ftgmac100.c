@@ -1092,7 +1092,9 @@ static ssize_t ftgmac100_receive(NetClientState *nc, const uint8_t *buf,
             break;
         }
         buf_len = (size <= s->rbsr) ? size : s->rbsr;
-        bd.des0 |= buf_len & 0x3fff;
+        /* A recycled descriptor may still contain the previous byte count. */
+        bd.des0 = (bd.des0 & ~FTGMAC100_RXDES0_VDBC) |
+                  (buf_len & FTGMAC100_RXDES0_VDBC);
         size -= buf_len;
 
         /* The last 4 bytes are the CRC.  */

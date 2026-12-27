@@ -248,6 +248,8 @@ static void usb_export_reset_finish(USBExportHC *hc, bool ok)
         done(hc->reset_opaque, ok);
     }
     usb_export_reset_next(hc);
+    /* A downstream reset suspends hub polling. Resume for later hotplug. */
+    usb_export_hub_step(hc);
 }
 
 static void usb_export_address_done(void *opaque)

@@ -120,6 +120,7 @@ REG32(EP_DESC_STATUS, 0xc)
 #define DESC1_LEN(w)            ((w) & 0xfff)
 #define DESC1_INTR              BIT(31)
 
+#define EP_TYPE_BULK            1
 #define EP_TYPE_ISO             3
 
 #define EP_DMA_RX_IDLE          0x0
@@ -410,6 +411,19 @@ static void aspeed_vhub_raise_ep_ack(AspeedVHubState *s, int i)
     aspeed_vhub_update_irq(s);
 }
 
+static uint32_t aspeed_vhub_packet_size(AspeedVHubEpn *e)
+{
+    uint32_t cfg = e->regs[R_EP_CONFIG];
+    uint32_t mps = FIELD_EX32(cfg, EP_CONFIG, MAX_PKT);
+
+    /* X10 firmware leaves MAX_PKT clear for high-speed bulk endpoints. */
+    if (!mps) {
+        return FIELD_EX32(cfg, EP_CONFIG, TYPE) == EP_TYPE_BULK ?
+               512 : VHUB_EPN_MAXPKT;
+    }
+    return mps;
+}
+
 /*
  * Serves an IN packet from the descriptors queued between the read and
  * write pointers. A descriptor carries up to eight packets; one whose
@@ -422,7 +436,7 @@ static AspeedVHubXfer aspeed_vhub_epn_xfer_in(AspeedVHubState *s, int i,
 {
     QEMUIOVector *iov = p->combined ? &p->combined->iov : &p->iov;
     AspeedVHubEpn *e = &s->epn[i];
-    uint32_t mps = FIELD_EX32(e->regs[R_EP_CONFIG], EP_CONFIG, MAX_PKT);
+    uint32_t mps = aspeed_vhub_packet_size(e);
     uint32_t wptr = FIELD_EX32(e->regs[R_EP_DESC_STATUS], EP_DESC_STATUS,
                                WPTR);
     uint32_t rptr = FIELD_EX32(e->regs[R_EP_DESC_STATUS], EP_DESC_STATUS,
@@ -431,9 +445,6 @@ static AspeedVHubXfer aspeed_vhub_epn_xfer_in(AspeedVHubState *s, int i,
     uint32_t desc[2], dlen, addr, chunk, seg;
     bool done = false, ack = false;
 
-    if (mps == 0) {
-        mps = VHUB_EPN_MAXPKT;
-    }
     rptr &= VHUB_DESC_MASK(s);
     wptr &= VHUB_DESC_MASK(s);
     trace_aspeed_vhub_epn_in(i, rptr, wptr, iov->size);
@@ -492,6 +503,57 @@ static AspeedVHubXfer aspeed_vhub_epn_xfer_in(AspeedVHubState *s, int i,
 }
 
 /*
+ * Descriptor OUT uses one posted buffer per USB packet. Report the actual
+ * byte count back in the descriptor and leave the transfer parked if the
+ * host supplied more packets than the guest has posted buffers for.
+ */
+static AspeedVHubXfer aspeed_vhub_epn_recv(AspeedVHubState *s, int i,
+                                          USBPacket *p)
+{
+    AspeedVHubEpn *e = &s->epn[i];
+    uint32_t *sts = &e->regs[R_EP_DESC_STATUS];
+    uint32_t mask = VHUB_DESC_MASK(s);
+    uint32_t rptr = FIELD_EX32(*sts, EP_DESC_STATUS, RPTR) & mask;
+    uint32_t wptr = FIELD_EX32(*sts, EP_DESC_STATUS, WPTR) & mask;
+    uint32_t mps = aspeed_vhub_packet_size(e);
+    uint8_t buf[VHUB_EPN_MAXPKT];
+
+    while (rptr != wptr) {
+        uint32_t base = (e->regs[R_EP_DESC_BASE] + rptr * 8) &
+                        VHUB_DMA_MASK(s);
+        uint32_t desc[2], addr, flags;
+        size_t len = MIN(p->iov.size - p->actual_length, mps);
+
+        if (address_space_read(&s->dram_as, base, MEMTXATTRS_UNSPECIFIED,
+                               desc, sizeof(desc)) != MEMTX_OK) {
+            return VHUB_XFER_ERROR;
+        }
+        addr = le32_to_cpu(desc[0]) & VHUB_DMA_MASK(s);
+        flags = le32_to_cpu(desc[1]);
+        usb_packet_copy(p, buf, len);
+        if (len && address_space_write(&s->dram_as, addr,
+                                       MEMTXATTRS_UNSPECIFIED, buf,
+                                       len) != MEMTX_OK) {
+            return VHUB_XFER_ERROR;
+        }
+        desc[1] = cpu_to_le32(deposit32(flags, 0, 12, len));
+        if (address_space_write(&s->dram_as, base + 4, MEMTXATTRS_UNSPECIFIED,
+                                &desc[1], sizeof(desc[1])) != MEMTX_OK) {
+            return VHUB_XFER_ERROR;
+        }
+        rptr = (rptr + 1) & mask;
+        *sts = FIELD_DP32(*sts, EP_DESC_STATUS, RPTR, rptr);
+        if ((flags & DESC1_INTR) || rptr == wptr) {
+            aspeed_vhub_raise_ep_ack(s, i);
+        }
+        if (p->actual_length == p->iov.size) {
+            return VHUB_XFER_DONE;
+        }
+    }
+    return VHUB_XFER_MORE;
+}
+
+/*
  * Single-stage OUT: each kick arms one buffer of TX_SIZE bytes. The host
  * packet is delivered in buffer-sized pieces and stays parked until all of
  * it has been taken.
@@ -532,7 +594,8 @@ static bool aspeed_vhub_epn_ready(AspeedVHubState *s, AspeedVHubEpn *e)
         return (FIELD_EX32(sts, EP_DESC_STATUS, RPTR) ^
                 FIELD_EX32(sts, EP_DESC_STATUS, WPTR)) & VHUB_DESC_MASK(s);
     }
-    return FIELD_EX32(sts, EP_DESC_STATUS, WPTR);
+    return (e->regs[R_EP_DMA_CTRL] & R_EP_DMA_CTRL_SINGLE_STAGE_MASK) &&
+           FIELD_EX32(sts, EP_DESC_STATUS, WPTR);
 }
 
 static AspeedVHubXfer aspeed_vhub_epn_xfer(AspeedVHubState *s, int i,
@@ -544,8 +607,9 @@ static AspeedVHubXfer aspeed_vhub_epn_xfer(AspeedVHubState *s, int i,
     if (p->pid == USB_TOKEN_IN && desc) {
         return aspeed_vhub_epn_xfer_in(s, i, p);
     }
-    if (p->pid == USB_TOKEN_OUT && !desc) {
-        return aspeed_vhub_epn_xfer_out(s, i, p);
+    if (p->pid == USB_TOKEN_OUT) {
+        return desc ? aspeed_vhub_epn_recv(s, i, p) :
+                      aspeed_vhub_epn_xfer_out(s, i, p);
     }
     qemu_log_mask(LOG_UNIMP, "%s: ep %d: %s in %s mode\n", __func__, i,
                   p->pid == USB_TOKEN_IN ? "IN" : "OUT",
@@ -623,16 +687,18 @@ static void aspeed_vhub_epn_write(AspeedVHubState *s, int i, int reg,
         aspeed_vhub_epn_config_write(s, i, val);
         break;
     case R_EP_DMA_CTRL:
+        if ((e->regs[reg] & R_EP_DMA_CTRL_SINGLE_STAGE_MASK) &&
+            !(val & R_EP_DMA_CTRL_SINGLE_STAGE_MASK)) {
+            e->regs[R_EP_DESC_STATUS] &= ~R_EP_DESC_STATUS_WPTR_MASK;
+        }
         e->regs[reg] = val & (R_EP_DMA_CTRL_DESC_MODE_MASK |
                               R_EP_DMA_CTRL_SINGLE_STAGE_MASK |
                               R_EP_DMA_CTRL_CTRL_RESET_MASK | BIT(3));
         if (val & R_EP_DMA_CTRL_CTRL_RESET_MASK) {
             e->desc_off = 0;
-        }
-        if (!(val & (R_EP_DMA_CTRL_DESC_MODE_MASK |
-                     R_EP_DMA_CTRL_SINGLE_STAGE_MASK))) {
-            /* stopping single-stage DMA drops an armed buffer */
-            e->regs[R_EP_DESC_STATUS] &= ~R_EP_DESC_STATUS_WPTR_MASK;
+        } else if (val & R_EP_DMA_CTRL_DESC_MODE_MASK) {
+            /* The driver can post buffers before starting the ring. */
+            aspeed_vhub_epn_kick(s, i);
         }
         break;
     case R_EP_DESC_BASE:
@@ -652,7 +718,8 @@ static uint32_t aspeed_vhub_epn_read(AspeedVHubState *s, int i, int reg)
     if (reg == R_EP_DMA_CTRL) {
         /* DMA is never caught mid-transfer, so it always reads idle */
         val = FIELD_DP32(val, EP_DMA_CTRL, PROC_STS,
-                         (val & R_EP_DMA_CTRL_DESC_MODE_MASK) ?
+                         (val & R_EP_DMA_CTRL_DESC_MODE_MASK) &&
+                         !(e->regs[R_EP_CONFIG] & R_EP_CONFIG_DIR_OUT_MASK) ?
                          EP_DMA_TX_IDLE : EP_DMA_RX_IDLE);
     }
     return val;

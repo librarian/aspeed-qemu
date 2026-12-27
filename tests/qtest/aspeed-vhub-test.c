@@ -876,6 +876,47 @@ static void test_bulk_out(void)
     qtest_quit(qts);
 }
 
+static void test_out_descriptors(void)
+{
+    QTestState *qts = start(true);
+    uint8_t data[543], got[544];
+    uint32_t base = VHUB_EPN(2);
+    int i;
+
+    pool_setup(qts);
+    for (i = 0; i < sizeof(data); i++) {
+        data[i] = i * 7;
+    }
+    /* The X10 CD-ROM driver posts a buffer before enabling descriptor DMA. */
+    qtest_writel(qts, base + EPN_CONFIG, EPN_CFG(DEV, 1, 1, EPN_BULK, 0));
+    desc(qts, 2, 0, BUF(0), 0, true);
+    desc(qts, 2, 1, BUF(1), 0, true);
+    qtest_writel(qts, base + EPN_DESC_STATUS, 1);
+    qtest_writel(qts, base + EPN_DMA_CTRL, 0);
+    qtest_writel(qts, base + EPN_DESC_BASE, RING(2));
+    qtest_memwrite(qts, DATA_ADDR, data, sizeof(data));
+    qtest_writeb(qts, BUF(1) + 31, 0xff);
+    host_bulk(qts, 1, false, sizeof(data));
+    g_assert_false(ehci_wait(qts, 0));
+    g_assert_cmphex(qtest_readl(qts, VHUB_EP_ACK_ISR), ==, 0);
+    qtest_writel(qts, base + EPN_DMA_CTRL, EPN_DMA_DESC_MODE);
+    g_assert_cmphex(qtest_readl(qts, RING(2) + 4), ==, DESC1_INTR | 512);
+    g_assert_cmphex(qtest_readl(qts, VHUB_EP_ACK_ISR), ==, 1 << 2);
+    qtest_writel(qts, VHUB_EP_ACK_ISR, 1 << 2);
+    qtest_writel(qts, base + EPN_DESC_STATUS, 2);
+    g_assert_true(ehci_wait(qts, 0));
+    g_assert_false(qtd_token(qts, 0) & QTD_HALTED);
+    g_assert_cmphex(qtest_readl(qts, RING(2) + 12), ==, DESC1_INTR | 31);
+    g_assert_cmphex(qtest_readl(qts, VHUB_EP_ACK_ISR), ==, 1 << 2);
+    g_assert_cmphex(EPN_RPTR(qtest_readl(qts, base + EPN_DESC_STATUS)), ==, 2);
+    qtest_memread(qts, BUF(0), got, 512);
+    qtest_memread(qts, BUF(1), got + 512, 32);
+    g_assert_cmpmem(got, sizeof(data), data, sizeof(data));
+    g_assert_cmphex(got[543], ==, 0xff);
+    ehci_stop(qts);
+    qtest_quit(qts);
+}
+
 static void test_out_stop_drops_buffer(void)
 {
     QTestState *qts = start(true);
@@ -1230,6 +1271,7 @@ int main(int argc, char **argv)
     qtest_add_func("/aspeed-vhub/bulk-in", test_bulk_in);
     qtest_add_func("/aspeed-vhub/bulk-in-drop", test_bulk_in_drop);
     qtest_add_func("/aspeed-vhub/bulk-in-unmatched", test_bulk_in_unmatched);
+    qtest_add_func("/aspeed-vhub/out-descriptors", test_out_descriptors);
     qtest_add_func("/aspeed-vhub/bulk-out", test_bulk_out);
     qtest_add_func("/aspeed-vhub/out-stop-drops-buffer",
                    test_out_stop_drops_buffer);

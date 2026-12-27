@@ -1346,6 +1346,14 @@ static void test_hub_vhub(void)
     g_assert_cmpint(peer_reply(&c, T_CONTROL, 1), ==, ST_SUCCESS);
     g_assert_cmpmem(pkt.data + 10, pkt.len - 10, gadget_dev, 18);
     g_assert_cmpmem(c.last_setup, 8, get_dev, 8);
+
+    /* A later media attach must still trigger the hub status poll. */
+    c.vport_change = VPORT_C_CONNECTION;
+    vhub_change(&c);
+    for (e = 0; e < 100 && c.vport_change; e++) {
+        pump_a(&c);
+    }
+    g_assert_cmphex(c.vport_change, ==, 0);
     stop(&c);
 }
 

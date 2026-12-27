@@ -133,7 +133,35 @@ logging out before reconnecting.
 python3 scripts/qatention/asus_io.py build "$ASUS" --disk "$DISK" --accel kvm
 ```
 
-## Check the real Supermicro iKVM path
+## Supermicro X12 and X13 on the AST2600 EVB
+
+Use the same Linux guest dependencies and client build as the ASUS I/O
+test, Python 3.11 or newer, and a QATENtion checkout with Redfish iKVM
+support. Supply the original vendor package for the selected board.
+
+* X12STH-F uses `X12STH-F-LN4F-SYS_2.6_AS01.06.18_SAA1.6.0-p7.zip`.
+* X13SAE-F uses `BMC_X13AST2600-F201MS_20260911_01.04.23_STDsph.zip`.
+
+```bash
+python3 scripts/qatention/supermicro.py build X12 "$X12_ZIP" \
+    --client build-key/asus-client --kernel "/boot/vmlinuz-$(uname -r)" \
+    --busybox /bin/busybox
+```
+
+Replace `X12 "$X12_ZIP"` with `X13 "$X13_ZIP"` for X13. The launcher
+verifies the package and flash SHA-256, runs a private snapshot with
+restricted networking and forwards HTTPS to loopback port 39443. The
+client uses the factory login and accepts the self-signed certificate
+only in this loopback test mode. Never point it at a live controller.
+
+The PC is already running at first login. Subsequent power cycles use H2,
+with power good on E2 and reset on H3. USB hub ports 1 and 3 carry composite HID and the virtual CD.
+The guest paints the console green at boot and blue on Space release.
+The test requires both colors over iKVM, keyboard and mouse events,
+the correct ISO contents and removal, reset, ACPI shutdown, forced
+power-off, cold boot and logout.
+
+## Check the Supermicro X10 iKVM path
 
 Use only in a trusted, disposable lab. Use the vendor image for the
 [X10SDV-6C+-TLN4F](https://www.supermicro.com/en/support/resources/downloadcenter/firmware/MBD-X10SDV-6C%2B-TLN4F/BMC).

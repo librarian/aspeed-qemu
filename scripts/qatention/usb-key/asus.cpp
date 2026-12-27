@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* Exercise QATENtion's MegaRAC controls in the isolated ASUS lab. */
+/* Exercise QATENtion's controls in the isolated AST2600 lab. */
 #include "core/media.h"
 #include "core/session.h"
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSocketNotifier>
@@ -15,24 +16,55 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     std::string line;
-    QFile ca("chain.pem");
-    if (argc != 2 || !ca.open(QIODevice::ReadOnly) || !std::getline(std::cin, line)) {
+    const bool smci = argc == 3 && std::string(argv[2]) == "--supermicro";
+    if ((!smci && argc != 2) || !std::getline(std::cin, line)) {
         return 1;
     }
-    auto ssl = QSslConfiguration::defaultConfiguration();
-    ssl.addCaCertificates(QSslCertificate::fromDevice(&ca));
-    QSslConfiguration::setDefaultConfiguration(ssl);
+    if (!smci) {
+        QFile ca("chain.pem");
+        if (!ca.open(QIODevice::ReadOnly)) {
+            return 1;
+        }
+        auto ssl = QSslConfiguration::defaultConfiguration();
+        ssl.addCaCertificates(QSslCertificate::fromDevice(&ca));
+        QSslConfiguration::setDefaultConfiguration(ssl);
+    }
     auto auth = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
 
     aten::Media media;
     aten::Session session;
     bool connected = false;
     int previous = -1;
+    bool loggedOut = false;
+    bool green = false, blue = false;
+    QObject::connect(&session, &aten::Session::logoutResult, &app,
+                     [&](int, bool ok) { loggedOut = ok; });
+    QObject::connect(&session, &aten::Session::frameReady, &app,
+                     [&](const QImage &frame) {
+        if (!smci || blue || frame.size() != QSize(640, 480)) {
+            return;
+        }
+        // The guest clears the VGA console twice. Ignore the text cursor.
+        for (int y = 16; y < 480; y += 32) {
+            for (int x = 16; x < 640; x += 32) {
+                QRgb p = frame.pixel(x, y);
+                int target = green ? qBlue(p) : qGreen(p);
+                int other = green ? qGreen(p) : qBlue(p);
+                if (target < 100 || qRed(p) + other > 50) {
+                    return;
+                }
+            }
+        }
+        std::cout << (green ? "blue" : "green") << std::endl;
+        blue = green;
+        green = true;
+    });
     QObject::connect(&session, &aten::Session::stateChanged, &app, [&] {
         if (connected && !session.connected()) {
             app.exit(1);
         }
-        if (session.powerControls() && !session.atenControls()) {
+        if (session.powerControls() && session.atenControls() == smci &&
+            session.webMedia()) {
             connected = true;
             int state = session.hostPower();
             if (state != previous) {
@@ -69,14 +101,17 @@ int main(int argc, char **argv)
         }
     });
     session.open({
-        {"host", "169.254.0.17"}, {"webPort", QString(argv[1]).toInt()},
+        {"host", smci ? "127.0.0.1" : "169.254.0.17"}, {"webPort", QString(argv[1]).toInt()},
         {"user", auth["username"].toString()}, {"password", auth["password"].toString()},
-        {"autoReconnect", false}, {"allowUntrusted", false},
+        {"autoReconnect", false}, {"allowUntrusted", smci},
     });
     int result = app.exec();
+    if (result) {
+        std::cerr << "Client failed: " << session.status().toStdString() << std::endl;
+    }
     connected = false;
     media.unmount();
     session.close();
     aten::Session::waitForShutdown({&session});
-    return result;
+    return result || (smci && !loggedOut);
 }

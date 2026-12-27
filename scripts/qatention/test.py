@@ -15,6 +15,7 @@ from asus import enable_dhcp
 from asus_io import AsusButtons, PORTS
 from bridge import command, qmp_session, scale
 from power import BUTTON, RESET, Buttons, computer, connect, power_link
+from supermicro import SupermicroButtons, prepare
 from x10 import export_ports, usb_devices
 
 
@@ -249,6 +250,39 @@ def power(build, work):
     print("PASS AST2400 power button, reset, forced off, restart and C0")
 
 
+def supermicro_board(build, work):
+    archive = work / "invalid.zip"
+    archive.write_bytes(b"invalid")
+    for board in ("X12", "X13"):
+        try:
+            prepare(board, archive, work / "unused.bin")
+        except ValueError as error:
+            assert "package SHA-256 mismatch" in str(error)
+        else:
+            raise AssertionError("Unverified firmware accepted")
+    with qtest(build / "qemu-system-arm", "-M", "ast2600-evb", "-nic", "none",
+               qmp=work / "smci.qmp") as (cmd, gpio):
+        buttons = SupermicroButtons()
+        cmd("writel 0x1e780024 0xc000000")
+
+        def sample(pins, now):
+            cmd(f"writel 0x1e780020 {pins << 24:#x}")
+            return buttons.sample(buttons.read(gpio), True, now)
+
+        idle = BUTTON | RESET
+        assert sample(idle, 0) is None
+        assert sample(BUTTON, 1) == "reset"
+        assert sample(idle, 2) is None
+        assert sample(RESET, 3) is None
+        assert sample(idle, 4) == "acpi"
+        assert sample(RESET, 5) is None
+        assert sample(idle, 12) == "off"
+        command(gpio, "qom-set", path="/machine/soc/gpio",
+                property=buttons.power_good, value=True)
+        assert cmd("readl 0x1e780020") & 4
+    print("PASS Supermicro AST2600 power, reset and E2 feedback")
+
+
 def asus_board(build, work):
     devices = export_ports([(work / (name + ".sock"), name, port)
                             for name, port in PORTS.items()])
@@ -348,6 +382,7 @@ def main():
         usb(build, Path(work))
         power(build, Path(work))
         asus_board(build, Path(work))
+        supermicro_board(build, Path(work))
     rgb = scale(b"P6\n2 1\n255\n" + bytes.fromhex("ff00000000ff"))
     assert rgb == (b"\xff\0\0" * 320 + b"\0\0\xff" * 320) * 480
 

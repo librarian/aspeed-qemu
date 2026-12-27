@@ -18,14 +18,26 @@ from x10 import launch, MEDIA_PORT
 
 MEDIA_INIT = """
 echo GUEST_READY
-until [ -b /dev/sr0 ] && mount -t iso9660 -o ro /dev/sr0 /media 2>/dev/null
-do
-    sleep 1
+# Some kernels also enumerate QEMU's empty IDE DVD drive as sr0.
+disc=
+while [ -z "$disc" ]; do
+    for drive in /sys/class/block/sr*; do
+        [ -r "$drive/device/vendor" ] || continue
+        read -r vendor < "$drive/device/vendor"
+        read -r model < "$drive/device/model"
+        [ "$vendor" = IPMI ] && [ "$model" = "Virtual CDROM" ] || continue
+        dev="/dev/${drive##*/}"
+        if mount -t iso9660 -o ro "$dev" /media 2>/dev/null; then
+            disc=$dev
+            break
+        fi
+    done
+    [ -n "$disc" ] || sleep 1
 done
 sha256sum /media/verify.bin
 umount /media
 echo READ_DONE
-while [ -b /dev/sr0 ]; do sleep 1; done
+while [ -b "$disc" ]; do sleep 1; done
 echo CD_REMOVED
 while true; do sleep 10; done
 """

@@ -5,8 +5,9 @@ This branch is a Linux x86-64 test fork. The first six changes are
 The USB model builds on the
 [sineferro USB patches](https://github.com/sineferro/qemu-build/tree/e5665d6a2b97554b070da6b5530803bf27b43951/patches).
 The AST2400 PCI variant, USB controller integration and Supermicro video
-path are local experiments. Keep the patch series separate when rebasing. Once QEMU ships
-equivalent host and BMC devices, rerun these tests before retiring the fork.
+path are local experiments. Keep the patch series separate when rebasing.
+Once QEMU ships equivalent host and BMC devices, rerun these tests before
+retiring the fork.
 
 ## Build and check
 
@@ -69,6 +70,29 @@ checks the decoded green image. It sends Space through host QMP and checks
 blue using a second console connection. The actual firmware handles web
 login, console negotiation, TLS, and the ASPEED stream. The x86 IPMI
 simulator is independent of the ARM guest.
+
+## Verify keyboard input through iKVM
+
+For a complete keyboard round trip, build the small helper against a local
+QATENtion source tree with its usual Qt, NSS and spdlog dependencies. Use
+an absolute path for `QA`. The helper connects only to the loopback guest
+and reads the disposable ADMIN password from stdin. It waits for the first
+frame, then presses and releases Space through QATENtion's session code.
+
+```bash
+cmake -S scripts/qatention/usb-key -B build-key -DQATENTION_SOURCE="$QA"
+cmake --build build-key --target usb-key -j4
+read -rs -p 'Disposable guest password: ' guest_password
+printf '\n'
+printf '%s\n' "$guest_password" | python3 scripts/qatention/live.py \
+  build "$IMAGE" "$QA" --usb-key build-key/usb-key --accel kvm
+unset guest_password
+```
+
+The test holds the x86 CPU until the BMC keyboard attaches, so SeaBIOS
+can discover it. Both green and blue frames must return through the
+firmware. This mode never sends a QMP key. The default test without
+`--usb-key` still uses QMP for a video-only check.
 
 ## Use another host with USB input
 

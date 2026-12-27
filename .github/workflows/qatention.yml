@@ -35,6 +35,7 @@ jobs:
           cp pc-bios/{bios.bin,bios-256k.bin,vgabios-stdvga.bin,kvmvapic.bin,linuxboot_dma.bin} kit/share/qemu/
           mkdir kit/qatention
           cp scripts/qatention/{*.py,README.md} kit/qatention/
+          cp -r scripts/qatention/usb-key kit/qatention/
           timeout 60 python3 -B kit/qatention/test.py kit/bin
           printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"quit"}' | \
             timeout 10 kit/bin/qemu-system-x86_64 \

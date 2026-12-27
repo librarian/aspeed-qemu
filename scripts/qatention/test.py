@@ -7,8 +7,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from bridge import scale
+from x10 import usb_devices
 
 
 @contextmanager
@@ -121,12 +123,35 @@ def video(binary, work):
     print("PASS AST2400 mode, IRQ, capture, frame change and DMA limits")
 
 
+def usb(build, work):
+    path = work / "hid.sock"
+    with qtest(build / "qemu-system-arm", "-M", "supermicrox11-bmc",
+               "-nic", "none", *usb_devices(path)) as bmc:
+        bmc("writel 0x1e6a0000 1")
+        assert not bmc("readl 0x1e6a000c") & 0x40
+        with qtest(build / "qemu-system-x86_64", "-M", "pc", "-nic", "none",
+                   "-device", "qemu-xhci,id=xh",
+                   "-chardev", f"socket,id=hid,path={path}",
+                   "-device", "usb-redir,chardev=hid,bus=xh.0") as host:
+            # The export controller resets the hub after the usbredir hello.
+            for _ in range(100):
+                host("clock_step 1000000")
+                bmc("clock_step 1000000")
+                if bmc("readl 0x1e6a000c") & 0x40:
+                    break
+                time.sleep(0.01)
+            else:
+                raise RuntimeError("Missing USB bus reset after host attach")
+    print("PASS x86 xHCI to AST2400 USB hub reset over usbredir")
+
+
 def main():
     build = Path(sys.argv[1]).resolve()
     for model, rev in (("ast2400", 0x30), ("ast2600", 0x52), ("ast2700", 0x72)):
         pci(build / "qemu-system-x86_64", model, rev)
     with tempfile.TemporaryDirectory() as work:
         video(build / "qemu-system-arm", Path(work))
+        usb(build, Path(work))
     rgb = scale(b"P6\n2 1\n255\n" + bytes.fromhex("ff00000000ff"))
     assert rgb == (b"\xff\0\0" * 320 + b"\0\0\xff" * 320) * 480
 

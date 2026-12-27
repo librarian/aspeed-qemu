@@ -52,7 +52,7 @@ Supported devices
  * Static Memory Controller (SMC or FMC) - Only SPI Flash support
  * SPI Memory Controller
  * USB 2.0 Controller
- * USB 2.0 virtual hub (AST2500, AST2600)
+ * USB 2.0 virtual hub (AST2400, AST2500, AST2600)
  * SD/MMC storage controllers
  * SDRAM controller (dummy interface for basic settings and training)
  * Watchdog Controller
@@ -88,9 +88,9 @@ USB virtual hub
 
 The virtual hub (``aspeed.vhub``) is the device side of the SoC's first USB
 port. The guest's ``aspeed-vhub`` driver presents a hub on it, with one
-gadget per downstream port: five on the AST2500, seven on the AST2600. The
-model has no hub logic of its own: the guest answers every hub request, and
-a downstream port is reachable from the host once the guest has enabled it.
+gadget per downstream port. The AST2400 and AST2500 have five ports and
+the AST2600 has seven. The guest answers each hub request and enables
+its downstream ports for the host.
 To give the hub a host, attach the hub function to a USB bus, for instance
 to the SoC's own EHCI2 so that the guest enumerates its own gadgets:
 
@@ -98,7 +98,9 @@ to the SoC's own EHCI2 so that the guest enumerates its own gadgets:
 
   -device aspeed.vhub-hub,vhub=/machine/soc/vhub,bus=usb-bus.1
 
-Isochronous endpoints, NAK interrupts, suspend and resume are not modelled.
+The downstream control endpoints support NAK interrupts at transfer
+stage boundaries. Isochronous endpoints, generic endpoint NAK interrupts,
+suspend and resume are not modelled.
 
 Boot options
 ------------

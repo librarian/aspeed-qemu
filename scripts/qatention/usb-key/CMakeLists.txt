@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+cmake_minimum_required(VERSION 3.24)
+project(qatention_usb_key LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(BUILD_TESTING OFF)
+if(NOT IS_ABSOLUTE "${QATENTION_SOURCE}")
+    message(FATAL_ERROR "Set QATENTION_SOURCE to an absolute QATENtion checkout")
+endif()
+add_subdirectory("${QATENTION_SOURCE}" qatention EXCLUDE_FROM_ALL)
+add_executable(usb-key main.cpp)
+target_link_libraries(usb-key PRIVATE qatention_core)

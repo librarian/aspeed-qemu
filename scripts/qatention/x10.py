@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Boot a disposable Supermicro 4.07 BMC for a local, trusted video bridge."""
+"""Boot a disposable Supermicro 4.07 BMC with video and optional USB."""
 
 import argparse
 import hashlib
@@ -30,12 +30,29 @@ def prepare(image, destination):
     destination.write_bytes(data)
 
 
-def launch(binaries, image, source, work):
+def usb_devices(path):
+    if path is None:
+        return []
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(path)
+    if path.parent.stat().st_mode & 0o077:
+        raise ValueError("Use a private USB socket directory (mode 0700)")
+    return [
+        "-device", "usb-export-hc,id=ux",
+        "-device", "aspeed.vhub-hub,vhub=/machine/soc/vhub,bus=ux.0,port=1",
+        "-chardev", "socket,id=hid,server=on,wait=off,path="
+                     + str(path.absolute()).replace(",", ",,"),
+        "-device", "usb-redir-export,hc=ux,port=1.1,chardev=hid",
+    ]
+
+
+def launch(binaries, image, source, work, usb=None):
     prepare(image, work / "flash.bin")
     return subprocess.Popen([
         binaries / "qemu-system-arm",
         "-M", "supermicrox11-bmc,video-source=" + str(source).replace(",", ",,"),
         "-m", "128M", "-accel", "tcg", "-display", "none", "-monitor", "none",
+        *usb_devices(usb),
         "-no-reboot", "-serial", "file:uart0",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-drive", "file=flash.bin,format=raw,if=mtd,snapshot=on",
@@ -50,10 +67,12 @@ def main():
     parser.add_argument("binaries", type=Path)
     parser.add_argument("image", type=Path)
     parser.add_argument("source", type=Path)
+    parser.add_argument("--usb", type=Path, metavar="SOCKET",
+                        help="Export keyboard and mouse via usbredir")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         with launch(args.binaries.resolve(), args.image,
-                    args.source.absolute(), Path(tmp)) as vm:
+                    args.source.absolute(), Path(tmp), args.usb) as vm:
             try:
                 print(f"Private boot log at {tmp}/uart0", flush=True)
                 raise SystemExit(vm.wait())

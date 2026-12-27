@@ -21,9 +21,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential git ninja-build pkg-config python3-venv python3-pip \
             python3-setuptools python3-wheel libglib2.0-dev libpixman-1-dev \
-            libslirp-dev libseccomp-dev libfdt-dev zlib1g-dev bison flex
+            libslirp-dev libusbredirparser-dev libseccomp-dev libfdt-dev zlib1g-dev bison flex
       - name: Build ARM BMC and x86 host
         run: scripts/qatention/build.sh build
+      - name: Test USB hub, forwarding and endpoints
+        run: timeout 180 scripts/qatention/test-usb.sh build
       - name: Test PCI devices and video
         run: timeout 60 python3 scripts/qatention/test.py build
       - name: Package Linux x86-64 binaries and data

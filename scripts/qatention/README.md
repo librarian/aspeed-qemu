@@ -194,6 +194,58 @@ following and enter the disposable guest password when prompted.
 Look for USB ID `0ea0:1111` and an IPMI Virtual CDROM in the guest.
 Unmount the filesystem inside Linux before stopping the client with Ctrl+C.
 
+## Control host power from QATENtion
+
+Use a bootable raw x86 disk and the same X10 firmware as above. This
+launcher starts the BMC, connects its GPIO pins to the PC, and handles
+video and USB in one process. Stop other lab instances first. The PC
+begins off. **Every power-on starts a fresh disk snapshot.** A reset
+preserves the current snapshot, while both shutdown modes discard it.
+
+```sh
+python3 scripts/qatention/power.py build "$IMAGE" "$DISK" --accel kvm --media
+```
+
+Omit `--media` to leave the virtual CD and loopback port 38623 disabled.
+Wait for `Host off`, connect QATENtion to 127.0.0.1 on HTTPS port 38443
+and console port 5900, and choose Power on. Reset reboots the running
+PC. Soft off sends the ACPI power button to the guest OS, which must
+handle it. Power off stops the PC even if the OS is unresponsive.
+The BMC remains running between boots. Ctrl+C stops both VMs.
+
+The bridge polls the X10 4.07 firmware's active-low E2 power and E3 reset
+signals using private QMP sockets. E2 starts low on this image. Its first
+release starts the PC. While running, a short press requests ACPI shutdown
+and a long press forces power off. We measured about four and six seconds
+respectively and use a five-second threshold at release. Pausing the BMC
+or severe scheduling delays can distort these timings. GPIO C0 reports
+power good from the PC's process lifetime, independently of OS readiness.
+The bridge blanks the video source when power is lost.
+
+### Run the end-to-end power test
+
+Build the helper as for the keyboard test. Use a matching Linux kernel,
+static BusyBox, kmod, cpio and module decompressor as for the media test.
+The kernel needs ACPI button and evdev support. The test opens both USB
+exports, so all three loopback ports must be free.
+
+```bash
+cmake -S scripts/qatention/usb-key -B build-key -DQATENTION_SOURCE="$QA"
+cmake --build build-key --target power-client -j4
+read -rs -p 'Disposable guest password: ' guest_password
+printf '\n'
+printf '%s\n' "$guest_password" | python3 scripts/qatention/power-test.py \
+  build "$IMAGE" build-key/power-client --kernel "/boot/vmlinuz-$(uname -r)" \
+  --busybox /bin/busybox --accel kvm
+unset guest_password
+```
+
+The client uses QATENtion's iKVM commands and checks returned power status.
+A diskless Linux guest reports each boot and records the ACPI event over
+serial. Reset must keep the same VM process. After soft and forced off,
+the test starts the PC again. Omit `--accel kvm` for TCG. The firmware-free
+test in CI drives the AST2400 GPIO registers directly with a TCG PC.
+
 ## Model boundaries
 
 * The bridge takes QMP PPM snapshots, scales to 640x480 and publishes
@@ -209,6 +261,6 @@ Unmount the filesystem inside Linux before stopping the client with Ctrl+C.
   Other firmware, resolutions and SoCs have not been validated.
 * USB input travels through the firmware, AST2400 virtual hub, usbredir
   socket and x86 xHCI controller. Virtual media uses a second USB socket.
-  Only read-only ISO media has been tested. Writable storage, booting
-  from CD, power control, sensors and host IPMI are outside this test.
+  The media test covers read-only ISO access. Writable storage, sensors
+  and a shared host IPMI controller remain outside these tests.
   The firmware-free CI tests do not boot vendor firmware.

@@ -57,7 +57,7 @@ def usb_devices(path=None, media=None):
     return devices
 
 
-def launch(binaries, image, source, work, usb=None, media=None):
+def launch(binaries, image, source, work, usb=None, media=None, qmp=False):
     forward = ("hostfwd=tcp:127.0.0.1:38443-:443,"
                "hostfwd=tcp:127.0.0.1:5900-:5900")
     if media:
@@ -68,6 +68,7 @@ def launch(binaries, image, source, work, usb=None, media=None):
         "-M", "supermicrox11-bmc,video-source=" + str(source).replace(",", ",,"),
         "-m", "128M", "-accel", "tcg", "-display", "none", "-monitor", "none",
         *usb_devices(usb, media),
+        *(["-qmp", "unix:bmc.qmp,server=on,wait=off"] if qmp else []),
         "-no-reboot", "-serial", "file:uart0",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-drive", "file=flash.bin,format=raw,if=mtd,snapshot=on",

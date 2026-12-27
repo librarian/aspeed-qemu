@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Firmware-free checks for the QATENtion QEMU device profiles."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 import socket
 import struct
@@ -12,11 +12,14 @@ import tempfile
 import time
 
 from bridge import scale
+from power import BUTTON, RESET, Buttons, connect, power_link
 from x10 import usb_devices
 
 
 @contextmanager
-def qtest(binary, *args, pass_fds=()):
+def qtest(binary, *args, pass_fds=(), qmp=None):
+    if qmp:
+        args += ("-qmp", f"unix:{qmp},server=on,wait=off")
     with subprocess.Popen([binary, "-accel", "qtest", "-display", "none",
                            "-nodefaults", "-qtest", "stdio", "-qtest-log",
                            "/dev/null", *args], stdin=subprocess.PIPE,
@@ -29,7 +32,11 @@ def qtest(binary, *args, pass_fds=()):
             if len(result) > 1:
                 return int(result[1], 0)
         try:
-            yield execute
+            with ExitStack() as stack:
+                if qmp:
+                    yield execute, connect(stack, vm, qmp)
+                else:
+                    yield execute
         finally:
             vm.terminate()
             vm.wait(timeout=5)
@@ -149,6 +156,49 @@ def ethernet(binary):
     print("PASS AST2400 recycled Ethernet buffer length")
 
 
+def power(build, work):
+    # A guest exiting during a press must not be restarted on release.
+    buttons = Buttons()
+    assert buttons.sample(BUTTON, True, 0) is None
+    assert buttons.sample(0, True, 1) is None
+    assert buttons.sample(BUTTON, False, 5) is None
+    assert buttons.sample(0, True, 6) is None
+    assert buttons.sample(BUTTON, True, 10) == "acpi"
+
+    host = [build / "qemu-system-x86_64", "-M", "pc", "-accel", "tcg",
+            "-display", "none", "-nic", "none", "-vga", "none",
+            "-device", "ast2400-vga", "-qmp", "unix:pc.qmp,server=on,wait=off"]
+    with qtest(build / "qemu-system-arm", "-M", "supermicrox11-bmc",
+               "-nic", "none", qmp=work / "bmc.qmp") as (cmd, gpio):
+        cmd("writel 0x1e780024 0x3c")
+        cmd("writel 0x1e780020 0x28")
+        now = 0
+        with power_link(work, gpio, host, lambda: now) as tick:
+            def pins(value):
+                cmd(f"writel 0x1e780020 {value:#x}")
+                pid = tick()
+                assert bool(cmd("readl 0x1e780000") & (1 << 16)) == bool(pid)
+                return pid
+
+            idle = BUTTON | RESET
+            assert pins(RESET) is None
+            # A BMC reading the old frame must not see a partial rewrite.
+            source = work / "frame.rgb"
+            source.write_bytes(b"old")
+            with source.open("rb") as reader:
+                first = pins(idle)
+                assert reader.read() == b"old"
+            assert source.stat().st_size == 640 * 480 * 3
+            assert first and pins(BUTTON) == first
+            assert pins(idle) == first
+            assert pins(RESET) == first
+            now += 6
+            assert pins(idle) is None
+            assert pins(RESET) is None
+            assert pins(idle)
+    print("PASS AST2400 power button, reset, forced off, restart and C0")
+
+
 def usb(build, work):
     path = work / "hid.sock"
     media = work / "media.sock"
@@ -182,6 +232,7 @@ def main():
         ethernet(build / "qemu-system-arm")
         video(build / "qemu-system-arm", Path(work))
         usb(build, Path(work))
+        power(build, Path(work))
     rgb = scale(b"P6\n2 1\n255\n" + bytes.fromhex("ff00000000ff"))
     assert rgb == (b"\xff\0\0" * 320 + b"\0\0\xff" * 320) * 480
 

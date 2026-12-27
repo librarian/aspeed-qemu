@@ -52,36 +52,49 @@ def guest_ready(work):
         return False
 
 
-def check(args, work, bmc, host, stream):
+def check(args, work, host, stream):
     source = work / "frame.rgb"
 
     def screen(rgb):
         publish(stream, work, source)
         return source.read_bytes() == rgb * (640 * 480)
 
-    wait_until(bmc, lambda: guest_ready(work), 200, "X10 boot")
     if args.usb_key:
-        # SeaBIOS scans for keyboards only during boot. Hold the PC until
-        # the firmware has switched the composite HID to absolute mode.
         def attached():
-            info = command(stream, "human-monitor-command",
-                           **{"command-line": "info usb"})
-            return "Speed 1.5 Mb/s, Product USB Redirection Device" in info
+            return command(stream, "qom-get",
+                           path="/machine/peripheral/firmware-hid",
+                           property="attached")
 
         wait_until(host, attached, 15, "USB HID attachment")
-        command(stream, "cont")
     wait_until(host, lambda: screen(b"\0\xff\0"), 30, "green host VGA")
     password = sys.stdin.buffer.readline()
     if not password.strip():
         raise ValueError("Supply the disposable guest password on stdin")
+    if args.usb_key:
+        with running(subprocess.Popen([args.usb_key],
+                                      stdin=subprocess.PIPE)) as client:
+            client.stdin.write(password)
+            client.stdin.close()
+            end = time.monotonic() + 35
+            while client.poll() is None:
+                if time.monotonic() >= end:
+                    raise TimeoutError("USB iKVM client")
+                publish(stream, work, source)
+                time.sleep(0.1)
+            if client.returncode or not screen(b"\0\0\xff"):
+                raise RuntimeError("USB keyboard round trip failed")
+    else:
+        check_video(args, work, host, stream, password, screen)
+    serial = (work / "uart0").read_bytes()
+    if any(s in serial for s in (b"Internal error:", b"Unhandled fault:",
+                                  b"Segmentation fault", b"Kernel panic")):
+        raise RuntimeError("Firmware reported a fault")
+
+
+def check_video(args, work, host, stream, password, screen):
     for color, channel in [("green", 1), ("blue", 0)]:
         if color == "blue":
-            if args.usb_key:
-                subprocess.run([args.usb_key], input=password, check=True,
-                               timeout=30)
-            else:
-                command(stream, "send-key",
-                        keys=[{"type": "qcode", "data": "spc"}])
+            command(stream, "send-key", keys=[{"type": "qcode", "data": "spc"}])
             wait_until(host, lambda: screen(b"\0\0\xff"), 10, "blue host VGA")
         output = work / f"{color}.bmp"
         subprocess.run([
@@ -97,10 +110,6 @@ def check(args, work, bmc, host, stream):
                 or first[channel] < 230 or sum(first) - first[channel] > 15):
             raise RuntimeError(f"Wrong decoded {color} frame")
         print(f"PASS Supermicro iKVM {color} {w}x{h}")
-    serial = (work / "uart0").read_bytes()
-    if any(s in serial for s in (b"Internal error:", b"Unhandled fault:",
-                                  b"Segmentation fault", b"Kernel panic")):
-        raise RuntimeError("Firmware reported a fault")
 
 
 def main():
@@ -124,16 +133,25 @@ def main():
         usb = work / "hid.sock" if args.usb_key else None
         bmc = stack.enter_context(running(
             launch(args.binaries, args.image, source, work, usb)))
+        wait_until(bmc, lambda: guest_ready(work), 200, "X10 boot")
         devices = []
+        machine = "pc"
         if usb:
-            wait_until(bmc, usb.is_socket, 10, "USB socket")
+            # usbredir starts its handshake only while the host is running.
+            # Allow time for the firmware to enumerate during the BIOS scan.
+            (work / "usb-wait").write_bytes(struct.pack("<I", 2000))
+            if args.accel == "tcg":
+                # SeaBIOS can stall in SMM polling the USB boot keyboard.
+                machine = "pc,smm=off"
             devices = [
-                "-S", "-device", "qemu-xhci,id=xh",
+                "-fw_cfg", "name=etc/usb-time-sigatt,file=usb-wait",
+                "-device", "qemu-xhci,id=xh",
                 "-chardev", "socket,id=hid,path=hid.sock,reconnect-ms=500",
-                "-device", "usb-redir,chardev=hid,bus=xh.0",
+                "-device", "usb-redir,id=firmware-hid,chardev=hid,bus=xh.0",
             ]
         with running(subprocess.Popen([
-            args.binaries / "qemu-system-x86_64", "-M", "pc", "-accel", args.accel,
+            args.binaries / "qemu-system-x86_64", "-M", machine,
+            "-accel", args.accel,
             "-m", "64", "-display", "none", "-nic", "none", "-vga", "none",
             "-device", "ast2400-vga,vgamem_mb=8",
             "-drive", "file=boot.img,if=ide,format=raw,snapshot=on",
@@ -150,7 +168,7 @@ def main():
                     if "QMP" not in json.loads(stream.readline()):
                         raise RuntimeError("Missing QMP greeting")
                     command(stream, "qmp_capabilities")
-                    check(args, work, bmc, host, stream)
+                    check(args, work, host, stream)
 
 
 if __name__ == "__main__":

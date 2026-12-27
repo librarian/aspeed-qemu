@@ -76,8 +76,9 @@ simulator is independent of the ARM guest.
 For a complete keyboard round trip, build the small helper against a local
 QATENtion source tree with its usual Qt, NSS and spdlog dependencies. Use
 an absolute path for `QA`. The helper connects only to the loopback guest
-and reads the disposable ADMIN password from stdin. It waits for the first
-frame, then presses and releases Space through QATENtion's session code.
+and reads the disposable ADMIN password from stdin. It verifies the green
+frame, presses and releases Space through QATENtion, and verifies the blue
+frame in the same console session.
 
 ```bash
 cmake -S scripts/qatention/usb-key -B build-key -DQATENTION_SOURCE="$QA"
@@ -89,10 +90,16 @@ printf '%s\n' "$guest_password" | python3 scripts/qatention/live.py \
 unset guest_password
 ```
 
-The test holds the x86 CPU until the BMC keyboard attaches, so SeaBIOS
-can discover it. Both green and blue frames must return through the
-firmware. This mode never sends a QMP key. The default test without
-`--usb-key` still uses QMP for a video-only check.
+The test boots the BMC first, gives SeaBIOS two seconds to detect USB
+devices and checks the redirected device's attachment. QEMU warns about
+the `etc/` prefix because SeaBIOS expects `etc/usb-time-sigatt` there.
+This mode never sends a QMP key. The default test without `--usb-key`
+uses QMP for a video check.
+
+For the TCG boot-sector test with USB, the script sets `pc,smm=off`.
+With SMM enabled the test PC stalled in System Management Mode while
+polling the boot keyboard. The KVM test and normal QEMU machine defaults
+are unchanged.
 
 ## Use another host with USB input
 

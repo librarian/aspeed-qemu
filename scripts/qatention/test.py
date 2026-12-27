@@ -62,10 +62,71 @@ def pci(binary, model, revision):
     print("PASS", model, "PCI and register access")
 
 
+def video(binary, work):
+    source = work / "frame.rgb"
+    source.write_bytes(b"\0\xff\0" * (640 * 480))
+    machine = "supermicrox11-bmc"
+    options = ["-m", "128M", "-nic", "none"]
+    with qtest(binary, "-M", machine, *options) as cmd:
+        assert cmd("readl 0x1e70035c") == 0  # stock stub
+    machine += f",video-source={source}"
+    with qtest(binary, "-M", machine, *options) as cmd:
+        def read(offset):
+            return cmd(f"readl {0x1e700000 + offset:#x}")
+
+        def write(offset, value):
+            cmd(f"writel {0x1e700000 + offset:#x} {value:#x}")
+
+        def capture(mode=0x400):
+            write(4, mode)
+            write(4, mode | 0x32)
+            cmd("clock_step 40000000")
+            assert read(0x308) == 10
+            write(0x308, 10)
+            return read(0x70)
+
+        write(0x304, 0x10)
+        write(4, 1)
+        cmd("clock_step 2000000")
+        assert read(0x308) == 16 and cmd("readl 0x1e6c0090") & 128
+        write(0x308, 16)
+        assert not cmd("readl 0x1e6c0090") & 128
+        for offset, size in [(0x90, 640), (0x94, 480)]:
+            edge = read(offset)
+            assert (edge >> 16) - (edge & 0xffff) + 1 == size
+        for offset, value in [(0x310, 0x5900000), (0x314, 0x7000000),
+                              (0x30, 0x28001e0), (0x34, 0x28001e0),
+                              (0x54, 0x6b00000), (0x58, 0x1f),
+                              (0x60, 0x825c3)]:
+            write(offset, value)
+        words = capture()
+        assert 0 < words * 4 == read(0x78)
+        assert read(0x74) == 1200 << 16
+        green = cmd("read 0x06b00000 32")
+        assert green and green == cmd("read 0x46b00000 32")
+        source.write_bytes(b"\0\0\xff" * (640 * 480))
+        assert capture() and green != cmd("read 0x06b00000 32")
+        # A nonuniform tile must also exercise AC Huffman coding.
+        source.write_bytes(b"\xff\xff\xff\0\0\0" * (320 * 480))
+        assert capture(0) > words and read(0x74) == 4800 << 16
+        write(0x58, 0)  # 4 KiB
+        assert capture() == 0
+        write(0x58, 0x1f)
+        for invalid in [0x58ffffc, 0x6fffffc, 0xfffffffc]:
+            write(0x54, invalid)
+            assert capture() == read(0x74) == read(0x78) == 0
+        write(0x54, 0x6b00000)
+        source.write_bytes(b"short")
+        assert capture() == 0
+    print("PASS AST2400 mode, IRQ, capture, frame change and DMA limits")
+
+
 def main():
     build = Path(sys.argv[1]).resolve()
     for model, rev in (("ast2400", 0x30), ("ast2600", 0x52), ("ast2700", 0x72)):
         pci(build / "qemu-system-x86_64", model, rev)
+    with tempfile.TemporaryDirectory() as work:
+        video(build / "qemu-system-arm", Path(work))
     rgb = scale(b"P6\n2 1\n255\n" + bytes.fromhex("ff00000000ff"))
     assert rgb == (b"\xff\0\0" * 320 + b"\0\0\xff" * 320) * 480
 

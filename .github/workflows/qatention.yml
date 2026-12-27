@@ -1,0 +1,42 @@
+name: QATENtion emulators
+on:
+  push:
+    branches: [qatention]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git ninja-build pkg-config python3-venv python3-pip \
+            python3-setuptools python3-wheel libglib2.0-dev libpixman-1-dev \
+            libslirp-dev libseccomp-dev libfdt-dev zlib1g-dev bison flex
+      - name: Build ARM BMC and x86 host
+        run: scripts/qatention/build.sh build
+      - name: Test PCI devices and video
+        run: timeout 60 python3 scripts/qatention/test.py build
+      - name: Package Linux x86-64 binaries and data
+        run: |
+          mkdir -p kit/bin kit/share/qemu
+          cp build/qemu-system-{arm,x86_64} kit/bin/
+          cp pc-bios/{bios.bin,bios-256k.bin,vgabios-stdvga.bin,kvmvapic.bin,linuxboot_dma.bin} kit/share/qemu/
+          cp -r scripts/qatention kit/
+          cp COPYING pc-bios/README kit/
+          git rev-parse HEAD >kit/REVISION
+          tar -czf qatention-linux-x86_64.tar.gz -C kit .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qatention-linux-x86_64
+          path: qatention-linux-x86_64.tar.gz
+          if-no-files-found: error

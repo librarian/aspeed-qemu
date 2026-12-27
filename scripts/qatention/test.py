@@ -151,14 +151,17 @@ def ethernet(binary):
 
 def usb(build, work):
     path = work / "hid.sock"
+    media = work / "media.sock"
     with qtest(build / "qemu-system-arm", "-M", "supermicrox11-bmc",
-               "-nic", "none", *usb_devices(path)) as bmc:
+               "-nic", "none", *usb_devices(path, media)) as bmc:
         bmc("writel 0x1e6a0000 1")
         assert not bmc("readl 0x1e6a000c") & 0x40
         with qtest(build / "qemu-system-x86_64", "-M", "pc", "-nic", "none",
                    "-device", "qemu-xhci,id=xh",
                    "-chardev", f"socket,id=hid,path={path}",
-                   "-device", "usb-redir,chardev=hid,bus=xh.0") as host:
+                   "-device", "usb-redir,chardev=hid,bus=xh.0",
+                   "-chardev", f"socket,id=cdrom,path={media}",
+                   "-device", "usb-redir,chardev=cdrom,bus=xh.0") as host:
             # The export controller resets the hub after the usbredir hello.
             for _ in range(100):
                 host("clock_step 1000000")

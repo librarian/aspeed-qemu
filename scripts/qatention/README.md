@@ -35,7 +35,10 @@ mode detection, interrupts, DMA limits and changing compressed frames.
 The USB tests build from source and exercise the virtual hub, USB export
 and USB networking. The AST2400 regression uses the guest EHCI controller
 to request an 18-byte descriptor from an eight-byte control endpoint.
-The ring test covers both 32-entry and 256-entry descriptor wraparound.
+The ring tests cover 32-entry and 256-entry descriptor wraparound, bulk
+OUT buffers posted before DMA starts, and a transfer paused between two
+descriptors. The Ethernet test reuses a receive descriptor for a shorter
+packet, which previously gave the firmware an incorrect frame length.
 
 ## Check the real Supermicro iKVM path
 
@@ -143,6 +146,54 @@ or control a VM. Stop the processes with Ctrl+C and remove the last frame
 and any stale sockets. For video alone omit the three xHCI/usbredir options
 and `--usb hid.sock`.
 
+## Verify USB virtual media
+
+The X10 firmware exposes its virtual CD-ROM on downstream port 1.2.
+The test builds a fresh ISO containing 256 KiB of random data and boots
+a diskless Linux PC with both USB exports connected. Only QATENtion is
+given the ISO. Linux must mount the CD read-only and report the correct
+SHA-256 over serial. The test stops the media client and waits for the
+drive to disappear. It uses a blank video source and needs no root access.
+
+Use the same IMAGE and QA as above. Free loopback TCP ports 38443, 5900
+and 38623. Install xorriso, cpio, kmod, static BusyBox and the decompressor
+for the installed kernel modules (xz, zstd or gzip). Use a readable x86-64
+kernel with devtmpfs, xHCI, USB storage, SCSI CD-ROM and ISO 9660 support.
+For a different installed kernel, supply its module version with
+`--release`. Omit `--accel kvm` for TCG.
+
+```bash
+read -rs -p 'Disposable guest password: ' guest_password
+printf '\n'
+printf '%s\n' "$guest_password" | python3 scripts/qatention/media.py \
+  build "$IMAGE" "$QA/build/qatention-capture" \
+  --kernel "/boot/vmlinuz-$(uname -r)" --busybox /bin/busybox --accel kvm
+unset guest_password
+```
+
+For an interactive Linux PC, add these arguments to the x86 command above
+and append `--media cdrom.sock` to the BMC command. Use the same private
+directory for both sockets.
+For media alone, omit the HID chardev, its usb-redir device and
+`--usb hid.sock`. Keep the xHCI controller.
+
+```sh
+-chardev socket,id=cdrom,path=cdrom.sock,reconnect-ms=500 \
+-device usb-redir,chardev=cdrom,bus=xh.0
+```
+
+The launcher forwards loopback TCP 38623 to the BMC's media service on
+TCP 623 only when media is enabled. In a separate terminal, run the
+following and enter the disposable guest password when prompted.
+
+```sh
+"$QA/build/qatention-capture" --host 127.0.0.1 --web-port 38443 \
+  --user ADMIN --vmedia-port 38623 --mount-iso "$ISO" --timeout 600
+```
+
+Look for USB ID `0ea0:1111` and an IPMI Virtual CDROM in the guest.
+Unmount the filesystem inside Linux before stopping the client with Ctrl+C.
+
 ## Model boundaries
 
 * The bridge takes QMP PPM snapshots, scales to 640x480 and publishes
@@ -157,6 +208,7 @@ and `--usb hid.sock`.
   updates, HQ refinement, standard JPEG mode and precise hardware timing.
   Other firmware, resolutions and SoCs have not been validated.
 * USB input travels through the firmware, AST2400 virtual hub, usbredir
-  socket and x86 xHCI controller. The launcher exports only the HID port.
-  Virtual media, power control, sensors and host IPMI remain separate.
+  socket and x86 xHCI controller. Virtual media uses a second USB socket.
+  Only read-only ISO media has been tested. Writable storage, booting
+  from CD, power control, sensors and host IPMI are outside this test.
   The firmware-free CI tests do not boot vendor firmware.

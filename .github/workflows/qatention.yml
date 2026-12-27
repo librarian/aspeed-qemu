@@ -26,7 +26,7 @@ jobs:
         run: scripts/qatention/build.sh build
       - name: Test USB hub, forwarding and endpoints
         run: timeout 180 scripts/qatention/test-usb.sh build
-      - name: Test PCI devices and video
+      - name: Test PCI devices, Ethernet, video and USB connections
         run: timeout 60 python3 scripts/qatention/test.py build
       - name: Package Linux x86-64 binaries and data
         run: |

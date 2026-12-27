@@ -30,35 +30,49 @@ def prepare(image, destination):
     destination.write_bytes(data)
 
 
-def usb_devices(path):
-    if path is None:
+MEDIA_PORT = 38623
+
+
+def usb_devices(path=None, media=None):
+    if path is None and media is None:
         return []
-    if path.exists() or path.is_symlink():
-        raise FileExistsError(path)
-    if path.parent.stat().st_mode & 0o077:
-        raise ValueError("Use a private USB socket directory (mode 0700)")
-    return [
+    if path and media and path.resolve() == media.resolve():
+        raise ValueError("Use separate sockets for HID and virtual media")
+    devices = [
         "-device", "usb-export-hc,id=ux",
         "-device", "aspeed.vhub-hub,vhub=/machine/soc/vhub,bus=ux.0,port=1",
-        "-chardev", "socket,id=hid,server=on,wait=off,path="
-                     + str(path.absolute()).replace(",", ",,"),
-        "-device", "usb-redir-export,hc=ux,port=1.1,chardev=hid",
     ]
+    for socket, name, port in [(path, "hid", 1), (media, "cdrom", 2)]:
+        if socket is None:
+            continue
+        if socket.exists() or socket.is_symlink():
+            raise FileExistsError(socket)
+        if socket.parent.stat().st_mode & 0o077:
+            raise ValueError("Use a private USB socket directory (mode 0700)")
+        devices += [
+            "-chardev", f"socket,id={name},server=on,wait=off,path="
+                         + str(socket.absolute()).replace(",", ",,"),
+            "-device", f"usb-redir-export,hc=ux,port=1.{port},chardev={name}",
+        ]
+    return devices
 
 
-def launch(binaries, image, source, work, usb=None):
+def launch(binaries, image, source, work, usb=None, media=None):
+    forward = ("hostfwd=tcp:127.0.0.1:38443-:443,"
+               "hostfwd=tcp:127.0.0.1:5900-:5900")
+    if media:
+        forward += f",hostfwd=tcp:127.0.0.1:{MEDIA_PORT}-:623"
     prepare(image, work / "flash.bin")
     return subprocess.Popen([
         binaries / "qemu-system-arm",
         "-M", "supermicrox11-bmc,video-source=" + str(source).replace(",", ",,"),
         "-m", "128M", "-accel", "tcg", "-display", "none", "-monitor", "none",
-        *usb_devices(usb),
+        *usb_devices(usb, media),
         "-no-reboot", "-serial", "file:uart0",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-drive", "file=flash.bin,format=raw,if=mtd,snapshot=on",
         "-nic", "user,id=first,restrict=on",
-        "-nic", "user,id=second,net=10.0.3.0/24,restrict=on,"
-                "hostfwd=tcp:127.0.0.1:38443-:443,hostfwd=tcp:127.0.0.1:5900-:5900",
+        "-nic", "user,id=second,net=10.0.3.0/24,restrict=on," + forward,
     ], cwd=work, stdin=subprocess.DEVNULL)
 
 
@@ -69,10 +83,13 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("--usb", type=Path, metavar="SOCKET",
                         help="Export keyboard and mouse via usbredir")
+    parser.add_argument("--media", type=Path, metavar="SOCKET",
+                        help="Export CD-ROM and forward TCP 38623 to 623")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         with launch(args.binaries.resolve(), args.image,
-                    args.source.absolute(), Path(tmp), args.usb) as vm:
+                    args.source.absolute(), Path(tmp),
+                    args.usb, args.media) as vm:
             try:
                 print(f"Private boot log at {tmp}/uart0", flush=True)
                 raise SystemExit(vm.wait())

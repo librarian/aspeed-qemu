@@ -96,7 +96,7 @@ typedef struct Ctx {
     /* Device descriptor requests the gadget stalls before it answers */
     int stall_dev_desc;
     /* A's vhub guest driver, when A exports a port of the virtual hub */
-    bool vhub;
+    int vport;
     uint16_t vport_status;
     uint16_t vport_change;
     int venable_in;
@@ -1175,15 +1175,15 @@ static const uint8_t gadget_cfg[32] = {
 #define VHUB_EP1_CTRL           (VHUB + 0x38)
 #define VHUB_EP1_STS_CHG        (VHUB + 0x3c)
 #define VHUB_SETUP(e)           (VHUB + 0x80 + 8 * (e))
-#define VHUB_DEV0               (VHUB + 0x100)
-#define VHUB_DEV0_ISR           (VHUB_DEV0 + 0x4)
-#define VHUB_DEV0_EP0_CTRL      (VHUB_DEV0 + 0x8)
-#define VHUB_DEV0_EP0_DATA      (VHUB_DEV0 + 0xc)
+#define VHUB_DEV(p)             (VHUB + 0x100 + 0x10 * ((p) - 1))
+#define VHUB_DEV_ISR(p)         (VHUB_DEV(p) + 0x4)
+#define VHUB_DEV_EP0_CTRL(p)    (VHUB_DEV(p) + 0x8)
+#define VHUB_DEV_EP0_DATA(p)    (VHUB_DEV(p) + 0xc)
 #define VHUB_ISR_SETUP          (1 << 0)
 #define VHUB_ISR_OUT_ACK        (1 << 1)
 #define VHUB_ISR_IN_ACK         (1 << 3)
 #define VHUB_ISR_BUS_RESET      (1 << 6)
-#define VHUB_ISR_DEVICE0        (1 << 9)
+#define VHUB_ISR_DEVICE(p)      (1 << (8 + (p)))
 #define VHUB_EP0_STALL          (1 << 0)
 #define VHUB_EP0_TX_RDY         (1 << 1)
 #define VHUB_EP0_RX_RDY         (1 << 2)
@@ -1230,7 +1230,7 @@ static void vhub_status(Ctx *c, uint32_t ctrl, uint32_t isr)
 
 static void vhub_change(Ctx *c)
 {
-    qtest_writel(c->a, VHUB_EP1_STS_CHG, c->vport_change ? 1 << 1 : 0);
+    qtest_writel(c->a, VHUB_EP1_STS_CHG, c->vport_change ? 1 << c->vport : 0);
 }
 
 /* Answers @req on the hub's EP0 */
@@ -1245,14 +1245,15 @@ static void vhub_hub_request(Ctx *c, const uint8_t *req)
     } else if (req[0] == 0xa0 && req[1] == 6) {
         vhub_in(c, VHUB_EP0_CTRL, VHUB_ISR, 0, vhub_hub_desc, MIN(len, 9));
     } else if (req[0] == 0xa3 && req[1] == 0) {
-        stw_le_p(st, port == 1 ? c->vport_status : VPORT_POWER);
-        stw_le_p(st + 2, port == 1 ? c->vport_change : 0);
+        stw_le_p(st, port == c->vport ? c->vport_status : VPORT_POWER);
+        stw_le_p(st + 2, port == c->vport ? c->vport_change : 0);
         vhub_in(c, VHUB_EP0_CTRL, VHUB_ISR, 0, st, 4);
-    } else if (req[0] == 0x23 && req[1] == 1 && port == 1) {
+    } else if (req[0] == 0x23 && req[1] == 1 && port == c->vport) {
         c->vport_change &= ~(1 << (value - 16));
         vhub_change(c);
         vhub_status(c, VHUB_EP0_CTRL, VHUB_ISR);
-    } else if (req[0] == 0x23 && req[1] == 3 && value == 4 && port == 1) {
+    } else if (req[0] == 0x23 && req[1] == 3 && value == 4 &&
+               port == c->vport) {
         c->vport_status |= VPORT_RESET;
         c->venable_in = VPORT_ENABLE_ROUNDS;
         vhub_status(c, VHUB_EP0_CTRL, VHUB_ISR);
@@ -1267,19 +1268,21 @@ static void vhub_hub_request(Ctx *c, const uint8_t *req)
 static void vhub_dev_request(Ctx *c, const uint8_t *req)
 {
     int len = req[6] | req[7] << 8;
+    uint32_t ctrl = VHUB_DEV_EP0_CTRL(c->vport);
+    uint32_t isr = VHUB_DEV_ISR(c->vport);
 
     c->setups++;
     memcpy(c->last_setup, req, 8);
     if (req[0] == 0x80 && req[1] == 6 && req[3] == 1) {
-        vhub_in(c, VHUB_DEV0_EP0_CTRL, VHUB_DEV0_ISR, 1, gadget_dev,
+        vhub_in(c, ctrl, isr, c->vport, gadget_dev,
                 MIN(len, 18));
     } else if (req[0] == 0x80 && req[1] == 6 && req[3] == 2) {
-        vhub_in(c, VHUB_DEV0_EP0_CTRL, VHUB_DEV0_ISR, 1, gadget_cfg,
+        vhub_in(c, ctrl, isr, c->vport, gadget_cfg,
                 MIN(len, (int)sizeof(gadget_cfg)));
     } else if (req[0] == 0x00) {
-        vhub_status(c, VHUB_DEV0_EP0_CTRL, VHUB_DEV0_ISR);
+        vhub_status(c, ctrl, isr);
     } else {
-        qtest_writel(c->a, VHUB_DEV0_EP0_CTRL, VHUB_EP0_STALL);
+        qtest_writel(c->a, ctrl, VHUB_EP0_STALL);
     }
 }
 
@@ -1287,7 +1290,7 @@ static void vhub_poll(Ctx *c)
 {
     uint8_t req[8];
 
-    if (!c->vhub) {
+    if (!c->vport) {
         return;
     }
     if (qtest_readl(c->a, VHUB_ISR) & VHUB_ISR_BUS_RESET) {
@@ -1298,15 +1301,20 @@ static void vhub_poll(Ctx *c)
         qtest_writel(c->a, VHUB_ISR, VHUB_ISR_SETUP);
         vhub_hub_request(c, req);
     }
-    if (qtest_readl(c->a, VHUB_DEV0_ISR) & VHUB_ISR_SETUP) {
-        qtest_memread(c->a, VHUB_SETUP(1), req, 8);
-        qtest_writel(c->a, VHUB_DEV0_ISR, VHUB_ISR_SETUP);
+    if (qtest_readl(c->a, VHUB_DEV_ISR(c->vport)) & VHUB_ISR_SETUP) {
+        qtest_memread(c->a, VHUB_SETUP(c->vport), req, 8);
+        qtest_writel(c->a, VHUB_DEV_ISR(c->vport), VHUB_ISR_SETUP);
         vhub_dev_request(c, req);
     }
     if (c->venable_in && !--c->venable_in) {
-        qtest_writel(c->a, VHUB_DEV0, VHUB_DEV_ENABLE | VHUB_DEV_EP0_IRQS);
+        if (c->vport == 2) {
+            /* Unexported keyboard still at address zero. */
+            qtest_writel(c->a, VHUB_DEV(1), VHUB_DEV_ENABLE);
+        }
+        qtest_writel(c->a, VHUB_DEV(c->vport),
+                     VHUB_DEV_ENABLE | VHUB_DEV_EP0_IRQS);
         qtest_writel(c->a, VHUB_IER, qtest_readl(c->a, VHUB_IER) |
-                     VHUB_ISR_DEVICE0);
+                     VHUB_ISR_DEVICE(c->vport));
         c->vport_status = (c->vport_status & ~VPORT_RESET) | VPORT_ENABLE |
                           VPORT_HIGH_SPEED;
         c->vport_change |= VPORT_C_RESET;
@@ -1314,28 +1322,27 @@ static void vhub_poll(Ctx *c)
     }
 }
 
-/* The gadget on virtual hub port 1, exported as port 1.1 */
-static void test_hub_vhub(void)
+static void test_hub_vhub(const void *data)
 {
     static const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
     Ctx c = { 0 };
+    int port = GPOINTER_TO_INT(data);
     int e;
 
     start_hub(&c, "-device aspeed.vhub-hub,vhub=/machine/soc/vhub,"
-              "bus=ux.0,port=1", "1.1");
+              "bus=ux.0,port=1", port == 1 ? "1.1" : "1.2");
     c.vport_status = VPORT_POWER | VPORT_CONNECTION;
     c.vport_change = VPORT_C_CONNECTION;
     qtest_writel(c.a, VHUB_EP0_DATA, VHUB_EP0_BUF(0));
-    qtest_writel(c.a, VHUB_DEV0_EP0_DATA, VHUB_EP0_BUF(1));
-    for (e = 1; e < 7; e++) {
-        qtest_writel(c.a, VHUB_DEV0 + 0x10 * e + 0xc, VHUB_EP0_BUF(e + 1));
+    for (e = 1; e <= 7; e++) {
+        qtest_writel(c.a, VHUB_DEV_EP0_DATA(e), VHUB_EP0_BUF(e));
     }
     qtest_writel(c.a, VHUB_EP1_CTRL, 1);
     qtest_writel(c.a, VHUB_IER, VHUB_ISR_SETUP | VHUB_ISR_OUT_ACK |
                  VHUB_ISR_IN_ACK | VHUB_ISR_BUS_RESET);
+    c.vport = port;
     vhub_change(&c);
     qtest_writel(c.a, VHUB_CTRL, 1);
-    c.vhub = true;
 
     peer_attach(&c);
     g_assert_cmpint(pkt.data[0], ==, 2);
@@ -1507,7 +1514,10 @@ int main(int argc, char **argv)
     qtest_add_func("/usb-export/hub/reset", test_hub_reset);
     qtest_add_func("/usb-export/hub/bad-ports", test_hub_bad_ports);
     if (qtest_has_device("aspeed.vhub-hub")) {
-        qtest_add_func("/usb-export/hub/vhub", test_hub_vhub);
+        qtest_add_data_func("/usb-export/hub/vhub", GINT_TO_POINTER(1),
+                            test_hub_vhub);
+        qtest_add_data_func("/usb-export/hub/vhub-second", GINT_TO_POINTER(2),
+                            test_hub_vhub);
     }
     qtest_add_func("/usb-export/peer/usb-net", test_peer_usb_net);
     qtest_add_func("/usb-export/peer/late-exporter", test_peer_late_exporter);

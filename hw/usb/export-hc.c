@@ -48,13 +48,27 @@ static void usb_export_done_bh(void *opaque)
     }
 }
 
+static USBDevice *usb_export_hub_child(USBExportHC *hc, int p);
+
 static void usb_export_xfer_run(USBExportXfer *x)
 {
     USBExportHC *hc = x->hc;
-    USBDevice *dev = usb_find_device(&hc->root, x->addr);
+    USBDevice *dev;
     USBPacket *p = &x->packet;
     bool in;
 
+    /*
+     * An unexported sibling can also be at address zero. Route SET_ADDRESS
+     * only to the port we reset, including on retries.
+     */
+    if (x == &hc->reset_xfer && hc->hub_address_port) {
+        dev = usb_export_hub_child(hc, hc->hub_address_port);
+        if (dev && (dev->state != USB_STATE_DEFAULT || dev->addr != 0)) {
+            dev = NULL;
+        }
+    } else {
+        dev = usb_find_device(&hc->root, x->addr);
+    }
     if (!dev) {
         usb_export_xfer_finish(x, USB_RET_NODEV);
         return;
@@ -242,6 +256,7 @@ static void usb_export_reset_finish(USBExportHC *hc, bool ok)
 {
     USBExportResetDone *done = hc->reset_done;
 
+    hc->hub_address_port = 0;
     hc->resetting = NULL;
     hc->reset_done = NULL;
     if (done) {
@@ -561,6 +576,7 @@ static void usb_export_hub_reset_step(USBExportHC *hc)
     }
     memcpy(hc->reset_xfer.setup, set_address, 8);
     hc->reset_xfer.setup[2] = hc->resetting->addr;
+    hc->hub_address_port = p;
     usb_export_xfer_submit(&hc->reset_xfer, 0, 0, NULL, 0, SCALE_MS);
 }
 

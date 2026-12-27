@@ -104,6 +104,7 @@ struct USBExportHC {
     uint16_t hub_status[USB_EXPORT_HUB_PORTS + 1];
     uint16_t hub_change[USB_EXPORT_HUB_PORTS + 1];
     int hub_reset_port;
+    int hub_address_port;
     bool hub_reset_sent;
     int hub_reset_polls;
     int hub_ctl_op;

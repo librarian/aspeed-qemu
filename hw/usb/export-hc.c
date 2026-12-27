@@ -250,9 +250,20 @@ static void usb_export_reset_finish(USBExportHC *hc, bool ok)
     usb_export_reset_next(hc);
 }
 
+static void usb_export_address_done(void *opaque)
+{
+    usb_export_reset_finish(opaque, true);
+}
+
 static void usb_export_reset_xfer_done(USBExportXfer *x)
 {
-    usb_export_reset_finish(x->hc, x->packet.status == USB_RET_SUCCESS);
+    if (x->packet.status != USB_RET_SUCCESS) {
+        usb_export_reset_finish(x->hc, false);
+        return;
+    }
+    /* USB 2.0 address recovery before the first descriptor request. */
+    timer_mod(x->hc->address_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
 }
 
 static void usb_export_reset_bh(void *opaque)
@@ -278,6 +289,8 @@ static void usb_export_reset_later(USBExportHC *hc, bool ok)
 #define PORT_STAT_CONNECTION    0x0001
 #define PORT_STAT_ENABLE        0x0002
 #define PORT_STAT_RESET         0x0010
+#define PORT_STAT_LOW_SPEED     0x0200
+#define PORT_STAT_HIGH_SPEED    0x0400
 #define PORT_RESET              4
 #define PORT_POWER              8
 #define PORT_C_CONNECTION       16
@@ -286,6 +299,8 @@ static void usb_export_reset_later(USBExportHC *hc, bool ok)
 
 enum {
     HUB_IDLE,
+    HUB_RESET_RECOVERY,
+    HUB_ADDRESS_RECOVERY,
     HUB_STARTING,
     HUB_RUNNING,
     HUB_FAILED,
@@ -363,6 +378,7 @@ static void usb_export_hub_stop(USBExportHC *hc, bool reset)
     hc->hub_state = HUB_IDLE;
     hc->hub_ports = 0;
     hc->hub_dirty = 0;
+    hc->next_poll_ns = 0;
     memset(hc->hub_status, 0, sizeof(hc->hub_status));
     memset(hc->hub_change, 0, sizeof(hc->hub_change));
     if (reset && dev && dev->attached) {
@@ -388,6 +404,8 @@ static void usb_export_hub_int_done(USBExportXfer *x)
         return;
     }
     if (x->packet.status == USB_RET_SUCCESS) {
+        /* Firmware can leave a change bit set for several USB frames. */
+        hc->next_poll_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + HUB_POLL_NS;
         bits = hc->hub_int_buf[0] | hc->hub_int_buf[1] << 8;
         hc->hub_dirty |= (bits >> 1) & MAKE_64BIT_MASK(0, hc->hub_ports);
     }
@@ -398,6 +416,16 @@ static void usb_export_hub_timer(void *opaque)
 {
     USBExportHC *hc = opaque;
 
+    if (hc->hub_state == HUB_RESET_RECOVERY) {
+        hc->hub_state = HUB_STARTING;
+        usb_export_hub_ctl(hc, OP_SET_ADDRESS, 0, 0x00, 5, hc->hub_addr, 0);
+        return;
+    }
+    if (hc->hub_state == HUB_ADDRESS_RECOVERY) {
+        hc->hub_state = HUB_STARTING;
+        usb_export_hub_ctl(hc, OP_DEVICE, 0, 0x80, 6, USB_DT_DEVICE << 8, 18);
+        return;
+    }
     if (hc->hub_reset_port) {
         hc->hub_dirty |= 1 << (hc->hub_reset_port - 1);
     }
@@ -424,7 +452,9 @@ static void usb_export_hub_ctl_done(USBExportXfer *x)
     }
     switch (hc->hub_ctl_op) {
     case OP_SET_ADDRESS:
-        usb_export_hub_ctl(hc, OP_DEVICE, 0, 0x80, 6, USB_DT_DEVICE << 8, 18);
+        hc->hub_state = HUB_ADDRESS_RECOVERY;
+        timer_mod(hc->hub_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
         return;
     case OP_DEVICE:
         if (len != 18 || d[1] != USB_DT_DEVICE || d[4] != USB_CLASS_HUB) {
@@ -489,7 +519,10 @@ static void usb_export_hub_start(USBExportHC *hc)
     trace_usb_export_hub_start(hc->hub_addr);
     usb_export_fail(hc, NULL, USB_RET_IOERROR);
     usb_device_reset(hc->root.dev);
-    usb_export_hub_ctl(hc, OP_SET_ADDRESS, 0, 0x00, 5, hc->hub_addr, 0);
+    /* Let the firmware service its reset IRQ before the first SETUP. */
+    hc->hub_state = HUB_RESET_RECOVERY;
+    timer_mod(hc->hub_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * SCALE_MS);
 }
 
 /* The port reset a user asked for: reset, wait for enable, address */
@@ -572,7 +605,11 @@ static void usb_export_hub_step(USBExportHC *hc)
     }
     /* The status-change endpoint is polled only while nothing is pending */
     if (hc->hub_int.state == USB_EXPORT_XFER_IDLE && !hc->hub_reset_port) {
-        usb_export_hub_int(hc);
+        if (hc->next_poll_ns > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
+            timer_mod(hc->hub_timer, hc->next_poll_ns);
+        } else {
+            usb_export_hub_int(hc);
+        }
     }
 }
 
@@ -612,6 +649,24 @@ USBDevice *usb_export_hc_find(USBExportHC *hc, const char *path)
         return NULL;
     }
     return dev;
+}
+
+/*
+ * A virtual hub can present devices of different speeds on the same port.
+ * Its guest reports the current speed in the USB 2.0 port status.
+ */
+int usb_export_hc_speed(USBExportHC *hc, USBDevice *dev)
+{
+    int p = usb_export_hub_port(dev->port->path);
+
+    if (!p) {
+        return dev->speed;
+    }
+    if (hc->hub_status[p] & PORT_STAT_LOW_SPEED) {
+        return USB_SPEED_LOW;
+    }
+    return hc->hub_status[p] & PORT_STAT_HIGH_SPEED ?
+           USB_SPEED_HIGH : USB_SPEED_FULL;
 }
 
 static void usb_export_reset_next(USBExportHC *hc)
@@ -786,6 +841,8 @@ static void usb_export_hc_realize(DeviceState *dev, Error **errp)
     usb_export_xfer_init(&hc->reset_xfer, hc, usb_export_reset_xfer_done);
     usb_export_xfer_init(&hc->hub_ctl, hc, usb_export_hub_ctl_done);
     usb_export_xfer_init(&hc->hub_int, hc, usb_export_hub_int_done);
+    hc->address_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                     usb_export_address_done, hc);
     hc->hub_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_export_hub_timer, hc);
     usb_bus_new(&hc->bus, sizeof(hc->bus), &usb_export_bus_ops, dev);
     usb_register_port(&hc->bus, &hc->root, hc, 0, &usb_export_port_ops,
@@ -807,6 +864,7 @@ static void usb_export_hc_unrealize(DeviceState *dev)
     usb_export_xfer_cleanup(&hc->hub_ctl);
     usb_export_xfer_cleanup(&hc->hub_int);
     timer_free(hc->hub_timer);
+    timer_free(hc->address_timer);
 }
 
 /* Packets in flight belong to the devices and cannot be migrated */

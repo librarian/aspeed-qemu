@@ -29,10 +29,13 @@
 #define VHUB_DEV(n)             (VHUB + 0x100 + 0x10 * (n))
 #define VHUB_EPN(i)             (VHUB + 0x200 + 0x10 * (i))
 
+#define CTRL_LONG_DESC          (1 << 18)
 #define CTRL_UPSTREAM_CONNECT   (1 << 0)
 #define ISR_EP0_SETUP           (1 << 0)
 #define ISR_EP0_OUT_ACK         (1 << 1)
 #define ISR_EP0_IN_ACK          (1 << 3)
+#define ISR_EP0_OUT_NAK         (1 << 2)
+#define ISR_EP0_IN_NAK          (1 << 4)
 #define ISR_BUS_RESET           (1 << 6)
 #define ISR_DEVICE(n)           (1 << (9 + (n)))
 #define ISR_EP_POOL_ACK         (1 << 16)
@@ -77,15 +80,15 @@
 #define EHCI1_PORTSC0           (EHCI1_OPREGS + 0x44)
 #define ORGATE                  "/machine/soc/ehci1-vhub-orgate"
 
-#define DRAM                    0x80000000
-#define QH_ADDR                 (DRAM + 0x1000)
-#define SETUP_ADDR              (DRAM + 0x1100)
-#define TD_ADDR(n)              (DRAM + 0x1200 + (n) * 0x20)
-#define DATA_ADDR               (DRAM + 0x2000)
+static uint32_t dram = 0x80000000;
+#define QH_ADDR                 (dram + 0x1000)
+#define SETUP_ADDR              (dram + 0x1100)
+#define TD_ADDR(n)              (dram + 0x1200 + (n) * 0x20)
+#define DATA_ADDR               (dram + 0x2000)
 #define DATA_MAX                4096
-#define EP0_BUF(e)              (DRAM + 0x8000 + 64 * (e))
-#define RING(i)                 (DRAM + 0x10000 + 0x800 * (i))
-#define BUF(i)                  (DRAM + 0x20000 + 0x1000 * (i))
+#define EP0_BUF(e)              (dram + 0x8000 + 64 * (e))
+#define RING(i)                 (dram + 0x10000 + 0x800 * (i))
+#define BUF(i)                  (dram + 0x20000 + 0x1000 * (i))
 
 #define NLPTR_T                 1
 #define NLPTR_QH                (1 << 1)
@@ -921,6 +924,35 @@ static void test_interrupt_in_parks(void)
     qtest_quit(qts);
 }
 
+static void test_descriptor_wrap(void)
+{
+    QTestState *qts = start(true);
+    int last;
+
+    pool_setup(qts);
+    for (last = 31; last <= 255; last += 224) {
+        uint32_t base = VHUB_EPN(1);
+
+        qtest_writel(qts, VHUB_CTRL, CTRL_UPSTREAM_CONNECT |
+                     (last == 255 ? CTRL_LONG_DESC : 0));
+        epn_enable(qts, 1, EPN_CFG(DEV, 2, 0, EPN_INT, 6), true);
+        qtest_writel(qts, base + EPN_DMA_CTRL, 0);
+        qtest_writel(qts, base + EPN_DESC_STATUS, last << 8 | last);
+        qtest_writel(qts, base + EPN_DMA_CTRL, EPN_DMA_DESC_MODE);
+        desc(qts, 1, last, BUF(0), 6, true);
+        qtest_writeb(qts, BUF(0), last);
+        /* X10 firmware leaves nonzero bits above its five-bit index. */
+        qtest_writel(qts, base + EPN_DESC_STATUS, last == 31 ? 0xa0 : 0);
+        host_bulk(qts, 2, true, 6);
+        g_assert_true(ehci_wait(qts, 0));
+        g_assert_false(qtd_token(qts, 0) & QTD_HALTED);
+        g_assert_cmphex(qtest_readb(qts, DATA_ADDR), ==, last);
+        g_assert_cmphex(qtest_readl(qts, base + EPN_DESC_STATUS), ==, 0);
+        ehci_stop(qts);
+    }
+    qtest_quit(qts);
+}
+
 static void test_disable_stalls_parked(void)
 {
     QTestState *qts = start(true);
@@ -1095,6 +1127,47 @@ static void test_registers(void)
     qtest_quit(qts);
 }
 
+static void test_ast2400_hid(void)
+{
+    const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
+    const uint8_t reply[18] = { 18, 1, 0, 2, 0, 0, 0, 8, 1, 2, 3, 4,
+                                5, 6, 7, 8, 9, 1 };
+    uint8_t in[DATA_MAX];
+    QTestState *qts = qtest_init("-machine supermicrox11-bmc -m 128M "
+                                 "-device aspeed.vhub-hub,"
+                                 "vhub=/machine/soc/vhub,bus=usb-bus.0");
+    int e = DEV + 1;
+    int off, n;
+
+    qtest_irq_intercept_in(qts, ORGATE);
+    dram = 0x40000000;
+    hub_up(qts);
+    g_assert_cmphex(qtest_readl(qts, VHUB_DEV(DEV) + DEV_EP0_DATA), ==,
+                    EP0_BUF(e) - dram);
+    dev_up(qts, DEV_EN_EP0_IRQS | (ISR_EP0_IN_NAK | ISR_EP0_OUT_NAK) << 2);
+    host_control_in(qts, 0, get_dev);
+    guest_take_setup(qts, e, get_dev);
+    g_assert_true(vhub_irq(qts));
+    guest_ack(qts, e, ISR_EP0_IN_NAK);
+    /* Queue the next eight bytes before clearing the previous completion. */
+    for (off = 0; off < sizeof(reply); off += n) {
+        n = MIN(8, sizeof(reply) - off);
+        qtest_memwrite(qts, EP0_BUF(e), reply + off, n);
+        qtest_writel(qts, ep0_ctrl(e), EP0_TX_LEN(n) | EP0_TX_RDY);
+        if (off) {
+            guest_ack(qts, e, ISR_EP0_IN_ACK);
+        }
+    }
+    guest_ack(qts, e, ISR_EP0_IN_ACK);
+    guest_ack(qts, e, ISR_EP0_OUT_NAK);
+    qtest_writel(qts, ep0_ctrl(e), EP0_RX_RDY);
+    guest_ack(qts, e, ISR_EP0_OUT_ACK);
+    g_assert_cmpint(host_finish_in(qts, in), ==, sizeof(reply));
+    g_assert_cmpmem(in, sizeof(reply), reply, sizeof(reply));
+    qtest_quit(qts);
+    dram = 0x80000000;
+}
+
 static void test_ast2500(void)
 {
     const uint8_t get_dev[8] = { 0x80, 6, 0, 1, 0, 0, 18, 0 };
@@ -1160,12 +1233,16 @@ int main(int argc, char **argv)
     qtest_add_func("/aspeed-vhub/bulk-out", test_bulk_out);
     qtest_add_func("/aspeed-vhub/out-stop-drops-buffer",
                    test_out_stop_drops_buffer);
+    qtest_add_func("/aspeed-vhub/descriptor-wrap", test_descriptor_wrap);
     qtest_add_func("/aspeed-vhub/interrupt-in-parks", test_interrupt_in_parks);
     qtest_add_func("/aspeed-vhub/disable-stalls-parked",
                    test_disable_stalls_parked);
     qtest_add_func("/aspeed-vhub/iso-refused", test_iso_refused);
     qtest_add_func("/aspeed-vhub/hub-unplug", test_hub_unplug);
     qtest_add_func("/aspeed-vhub/migration", test_migration);
+    if (qtest_has_machine("supermicrox11-bmc")) {
+        qtest_add_func("/aspeed-vhub/ast2400-hid", test_ast2400_hid);
+    }
     if (qtest_has_machine("ast2500-evb")) {
         qtest_add_func("/aspeed-vhub/ast2500", test_ast2500);
     }

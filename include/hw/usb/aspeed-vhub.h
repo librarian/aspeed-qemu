@@ -12,6 +12,7 @@
 #include "qom/object.h"
 
 #define TYPE_ASPEED_VHUB "aspeed.vhub"
+#define TYPE_ASPEED_VHUB_AST2400 TYPE_ASPEED_VHUB "-ast2400"
 #define TYPE_ASPEED_VHUB_AST2500 TYPE_ASPEED_VHUB "-ast2500"
 #define TYPE_ASPEED_VHUB_AST2600 TYPE_ASPEED_VHUB "-ast2600"
 OBJECT_DECLARE_TYPE(AspeedVHubState, AspeedVHubClass, ASPEED_VHUB)
@@ -40,6 +41,8 @@ typedef struct AspeedVHubEp0 {
     uint8_t *data;
     uint32_t setup_len;
     uint32_t offset;
+    uint32_t pending_ack;
+    uint8_t max_packet;
     bool dir_in;
     /* IN data stage sent; the transfer ends with the status stage */
     bool data_done;
@@ -90,6 +93,7 @@ struct AspeedVHubState {
 struct AspeedVHubClass {
     SysBusDeviceClass parent_class;
 
+    uint32_t dma_mask;
     uint32_t num_ports;
     uint32_t num_epns;
     uint64_t mmio_size;

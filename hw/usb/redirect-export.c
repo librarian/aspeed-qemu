@@ -456,7 +456,7 @@ static void export_send_connect(USBRedirExport *s)
     if (!dev) {
         return;
     }
-    c.speed = dev->speed;
+    c.speed = usb_export_hc_speed(s->hc, dev);
     c.device_class = s->dev_desc[4];
     c.device_subclass = s->dev_desc[5];
     c.device_protocol = s->dev_desc[6];
@@ -670,7 +670,7 @@ static int64_t export_int_retry_ns(USBRedirExport *s, ExportEp *e)
     USBDevice *dev = usb_export_hc_find(s->hc, s->port);
     int64_t ns;
 
-    if (dev && dev->speed == USB_SPEED_HIGH) {
+    if (dev && usb_export_hc_speed(s->hc, dev) == USB_SPEED_HIGH) {
         ns = (125 * SCALE_US) << (MIN(MAX(e->interval, 1), 16) - 1);
     } else {
         ns = MAX(e->interval, 1) * SCALE_MS;

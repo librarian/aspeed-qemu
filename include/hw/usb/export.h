@@ -93,6 +93,7 @@ struct USBExportHC {
     void *reset_opaque;
     bool reset_ok;
     QEMUBH *reset_bh;
+    QEMUTimer *address_timer;
 
     /* A hub on the root port, driven for the users of its ports */
     int hub_state;
@@ -111,6 +112,7 @@ struct USBExportHC {
     USBExportXfer hub_int;
     uint8_t hub_buf[64];
     uint8_t hub_int_buf[2];
+    int64_t next_poll_ns;
     QEMUTimer *hub_timer;
 };
 
@@ -132,6 +134,7 @@ bool usb_export_hc_watch(USBExportHC *hc, USBExportWatch *w, Error **errp);
 void usb_export_hc_unwatch(USBExportHC *hc, USBExportWatch *w);
 /* Marks whether @w has a peer; a hub is run while a user below it does. */
 void usb_export_hc_set_active(USBExportHC *hc, USBExportWatch *w, bool on);
+int usb_export_hc_speed(USBExportHC *hc, USBDevice *dev);
 /* The device at @path, if attached; NULL otherwise. */
 USBDevice *usb_export_hc_find(USBExportHC *hc, const char *path);
 /*

@@ -35,6 +35,7 @@
 /* Global registers */
 REG32(CTRL, 0x00)
     FIELD(CTRL, UPSTREAM_CONNECT,       0, 1)
+    FIELD(CTRL, LONG_DESC,             18, 1)
 REG32(CONF, 0x04)
 REG32(IER, 0x08)
 REG32(ISR, 0x0c)
@@ -101,6 +102,9 @@ REG32(EP_DESC_STATUS, 0xc)
 #define EP0_OUT_ACK             R_ISR_EP0_OUT_ACK_MASK
 #define EP0_IN_ACK              R_ISR_EP0_IN_ACK_MASK
 
+#define EP0_OUT_NAK             BIT(2)
+#define EP0_IN_NAK              BIT(4)
+
 #define EP0_CTRL_WMASK          (R_EP0_CTRL_STALL_MASK | \
                                  R_EP0_CTRL_TX_RDY_MASK | \
                                  R_EP0_CTRL_RX_RDY_MASK | \
@@ -108,8 +112,10 @@ REG32(EP_DESC_STATUS, 0xc)
 
 #define VHUB_EP0_MAXPKT         64
 #define VHUB_EPN_MAXPKT         1024
-#define VHUB_DESCS              256
-#define VHUB_DMA_MASK           0x7fffffff
+/* Short rings have five-bit producer and consumer indices. */
+#define VHUB_DESC_MASK(s)   (FIELD_EX32((s)->regs[R_CTRL], CTRL, LONG_DESC) ? \
+                             0xff : 0x1f)
+#define VHUB_DMA_MASK(s)        (ASPEED_VHUB_GET_CLASS(s)->dma_mask)
 
 #define DESC1_LEN(w)            ((w) & 0xfff)
 #define DESC1_INTR              BIT(31)
@@ -181,6 +187,12 @@ static uint32_t aspeed_vhub_ep0_buf(AspeedVHubState *s, int e)
 static void aspeed_vhub_ep0_raise(AspeedVHubState *s, int e, uint32_t mask)
 {
     if (e) {
+        /*
+         * A driver can arm the next packet before clearing the previous
+         * ACK. Preserve the second completion across that W1C.
+         */
+        s->ep0[e].pending_ack |= s->dev_regs[e - 1][R_DEV_ISR] & mask &
+                                 (EP0_IN_ACK | EP0_OUT_ACK);
         s->dev_regs[e - 1][R_DEV_ISR] |= mask;
     } else {
         s->regs[R_ISR] |= mask;
@@ -237,7 +249,16 @@ static void aspeed_vhub_ep0_tx_ready(AspeedVHubState *s, int e, uint32_t val)
         return;
     }
     ep->offset += n;
-    if (txlen < VHUB_EP0_MAXPKT || ep->offset >= ep->setup_len) {
+    /* bMaxPacketSize0 can be as small as eight for downstream HID. */
+    if (e && ep->offset == n && n >= 8 &&
+        s->regs[R_SETUP0 + 2 * e] == (USB_DIR_IN |
+                                      USB_REQ_GET_DESCRIPTOR << 8 |
+                                      USB_DT_DEVICE << 24) &&
+        (ep->data[7] == 8 || ep->data[7] == 16 ||
+         ep->data[7] == 32 || ep->data[7] == 64)) {
+        ep->max_packet = ep->data[7];
+    }
+    if (txlen < ep->max_packet || ep->offset >= ep->setup_len) {
         ep->data_done = true;
     }
     aspeed_vhub_ep0_raise(s, e, EP0_IN_ACK);
@@ -265,7 +286,7 @@ static void aspeed_vhub_ep0_rx_ready(AspeedVHubState *s, int e)
         return;
     }
 
-    n = MIN(ep->setup_len - ep->offset, VHUB_EP0_MAXPKT);
+    n = MIN(ep->setup_len - ep->offset, ep->max_packet);
     if (n && address_space_write(&s->dram_as, aspeed_vhub_ep0_buf(s, e),
                                  MEMTXATTRS_UNSPECIFIED, ep->data + ep->offset,
                                  n) != MEMTX_OK) {
@@ -304,12 +325,28 @@ static void aspeed_vhub_ep0_setup(AspeedVHubState *s, int e, USBDevice *udev,
     AspeedVHubEp0 *ep = &s->ep0[e];
     uint8_t type = request >> 8;
     uint8_t req = request & 0xff;
+    uint32_t pending = e ? s->dev_regs[e - 1][R_DEV_ISR] : s->regs[R_ISR];
+    uint32_t enabled = e ? FIELD_EX32(s->dev_regs[e - 1][R_DEV_EN_CTRL],
+                                     DEV_EN_CTRL, IRQ_EN) : s->regs[R_IER];
 
+    /*
+     * Do not overwrite a SETUP while the firmware is acknowledging
+     * the previous control transfer. The export bus retries a NAK.
+     */
+    if (p->parameter && (pending & enabled &
+                         (EP0_SETUP | EP0_OUT_ACK | EP0_IN_ACK))) {
+        p->status = USB_RET_NAK;
+        return;
+    }
     s->regs[R_SETUP0 + 2 * e] = type | req << 8 | (value & 0xffff) << 16;
     s->regs[R_SETUP0 + 2 * e + 1] = (index & 0xffff) | (length & 0xffff) << 16;
     /* a new SETUP clears the EP0 stall */
     *aspeed_vhub_ep0_ctrl(s, e) &= ~R_EP0_CTRL_STALL_MASK;
 
+    ep->pending_ack = 0;
+    if (!ep->max_packet) {
+        ep->max_packet = VHUB_EP0_MAXPKT;
+    }
     ep->packet = p;
     ep->data = data;
     ep->setup_len = length;
@@ -397,18 +434,20 @@ static AspeedVHubXfer aspeed_vhub_epn_xfer_in(AspeedVHubState *s, int i,
     if (mps == 0) {
         mps = VHUB_EPN_MAXPKT;
     }
+    rptr &= VHUB_DESC_MASK(s);
+    wptr &= VHUB_DESC_MASK(s);
     trace_aspeed_vhub_epn_in(i, rptr, wptr, iov->size);
 
     while (rptr != wptr) {
         if (address_space_read(&s->dram_as,
                                (e->regs[R_EP_DESC_BASE] + rptr * 8) &
-                               VHUB_DMA_MASK, MEMTXATTRS_UNSPECIFIED,
+                               VHUB_DMA_MASK(s), MEMTXATTRS_UNSPECIFIED,
                                desc, sizeof(desc)) != MEMTX_OK) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: ep %d descriptor read failed\n",
                           __func__, i);
             return VHUB_XFER_ERROR;
         }
-        addr = le32_to_cpu(desc[0]) & VHUB_DMA_MASK;
+        addr = le32_to_cpu(desc[0]) & VHUB_DMA_MASK(s);
         dlen = DESC1_LEN(le32_to_cpu(desc[1]));
 
         chunk = MIN(dlen - MIN(e->desc_off, dlen),
@@ -416,7 +455,7 @@ static AspeedVHubXfer aspeed_vhub_epn_xfer_in(AspeedVHubState *s, int i,
         while (chunk) {
             seg = MIN(chunk, sizeof(buf));
             if (address_space_read(&s->dram_as,
-                                   (addr + e->desc_off) & VHUB_DMA_MASK,
+                                   (addr + e->desc_off) & VHUB_DMA_MASK(s),
                                    MEMTXATTRS_UNSPECIFIED, buf,
                                    seg) != MEMTX_OK) {
                 qemu_log_mask(LOG_GUEST_ERROR,
@@ -433,7 +472,7 @@ static AspeedVHubXfer aspeed_vhub_epn_xfer_in(AspeedVHubState *s, int i,
             break;
         }
 
-        rptr = (rptr + 1) % VHUB_DESCS;
+        rptr = (rptr + 1) & VHUB_DESC_MASK(s);
         e->desc_off = 0;
         if (le32_to_cpu(desc[1]) & DESC1_INTR) {
             ack = true;
@@ -471,7 +510,7 @@ static AspeedVHubXfer aspeed_vhub_epn_xfer_out(AspeedVHubState *s, int i,
     if (len) {
         usb_packet_copy(p, buf, len);
         if (address_space_write(&s->dram_as,
-                                e->regs[R_EP_DESC_BASE] & VHUB_DMA_MASK,
+                                e->regs[R_EP_DESC_BASE] & VHUB_DMA_MASK(s),
                                 MEMTXATTRS_UNSPECIFIED, buf,
                                 len) != MEMTX_OK) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: ep %d OUT data write failed\n",
@@ -485,13 +524,13 @@ static AspeedVHubXfer aspeed_vhub_epn_xfer_out(AspeedVHubState *s, int i,
     return p->actual_length >= p->iov.size ? VHUB_XFER_DONE : VHUB_XFER_MORE;
 }
 
-static bool aspeed_vhub_epn_ready(AspeedVHubEpn *e)
+static bool aspeed_vhub_epn_ready(AspeedVHubState *s, AspeedVHubEpn *e)
 {
     uint32_t sts = e->regs[R_EP_DESC_STATUS];
 
     if (FIELD_EX32(e->regs[R_EP_DMA_CTRL], EP_DMA_CTRL, DESC_MODE)) {
-        return FIELD_EX32(sts, EP_DESC_STATUS, RPTR) !=
-               FIELD_EX32(sts, EP_DESC_STATUS, WPTR);
+        return (FIELD_EX32(sts, EP_DESC_STATUS, RPTR) ^
+                FIELD_EX32(sts, EP_DESC_STATUS, WPTR)) & VHUB_DESC_MASK(s);
     }
     return FIELD_EX32(sts, EP_DESC_STATUS, WPTR);
 }
@@ -519,7 +558,7 @@ static void aspeed_vhub_epn_kick(AspeedVHubState *s, int i)
 {
     AspeedVHubEpn *e = &s->epn[i];
 
-    if (!e->pkt || !aspeed_vhub_epn_ready(e)) {
+    if (!e->pkt || !aspeed_vhub_epn_ready(s, e)) {
         return;
     }
     switch (aspeed_vhub_epn_xfer(s, i, e->pkt)) {
@@ -548,7 +587,9 @@ static void aspeed_vhub_epn_status_write(AspeedVHubState *s, int i,
     if (FIELD_EX32(e->regs[R_EP_DMA_CTRL], EP_DMA_CTRL, DESC_MODE)) {
         val = FIELD_DP32(val, EP_DESC_STATUS, RPTR, rptr);
     }
-    e->regs[R_EP_DESC_STATUS] = val & 0x07ffffff;
+    e->regs[R_EP_DESC_STATUS] = val & (0x07ff0000 |
+                                       VHUB_DESC_MASK(s) << 8 |
+                                       VHUB_DESC_MASK(s));
     aspeed_vhub_epn_kick(s, i);
 }
 
@@ -673,14 +714,38 @@ static void aspeed_vhub_dev_write(AspeedVHubState *s, int n, int reg,
             aspeed_vhub_port_disable(s, n);
         }
         break;
-    case R_DEV_ISR:
+    case R_DEV_ISR: {
+        AspeedVHubEp0 *ep = &s->ep0[n + 1];
+        uint32_t ack = regs[reg] & val;
+        uint32_t enabled = FIELD_EX32(regs[R_DEV_EN_CTRL], DEV_EN_CTRL, IRQ_EN);
+        uint32_t nak = 0;
+
         regs[reg] &= ~val;
+        regs[reg] |= ep->pending_ack & val;
+        ep->pending_ack &= ~val;
+
+        /*
+         * The firmware waits for a NAK before priming the next stage.
+         * A control read ends in OUT, a control write ends in IN.
+         */
+        if (ack & EP0_SETUP) {
+            nak = ep->dir_in || !ep->setup_len ? EP0_IN_NAK : EP0_OUT_NAK;
+        } else if (ep->packet && !(regs[reg] & (EP0_IN_ACK | EP0_OUT_ACK))) {
+            if ((ack & EP0_IN_ACK) && ep->dir_in && ep->data_done) {
+                nak = EP0_OUT_NAK;
+            } else if ((ack & EP0_OUT_ACK) && !ep->dir_in &&
+                       ep->offset == ep->setup_len) {
+                nak = EP0_IN_NAK;
+            }
+        }
+        regs[reg] |= nak & enabled;
         break;
+    }
     case R_DEV_EP0_CTRL:
         aspeed_vhub_ep0_ctrl_write(s, n + 1, val);
         break;
     case R_DEV_EP0_DATA:
-        regs[reg] = val & VHUB_DMA_MASK;
+        regs[reg] = val & VHUB_DMA_MASK(s);
         break;
     }
     aspeed_vhub_update_irq(s);
@@ -691,6 +756,8 @@ static void aspeed_vhub_dev_reset(AspeedVHubState *s, int n)
     aspeed_vhub_port_disable(s, n);
     memset(s->dev_regs[n], 0, sizeof(s->dev_regs[n]));
     aspeed_vhub_ep0_finish(s, n + 1, USB_RET_IOERROR);
+    s->ep0[n + 1].max_packet = 0;
+    s->ep0[n + 1].pending_ack = 0;
 }
 
 static void aspeed_vhub_set_pullup(AspeedVHubState *s, bool on)
@@ -827,7 +894,7 @@ static void aspeed_vhub_write(void *opaque, hwaddr offset, uint64_t data,
         aspeed_vhub_ep0_ctrl_write(s, 0, val);
         break;
     case R_EP0_DATA:
-        s->regs[reg] = val & VHUB_DMA_MASK;
+        s->regs[reg] = val & VHUB_DMA_MASK(s);
         break;
     case R_EP1_CTRL:
         /* bit 2 resets the data toggle, which is not modelled */
@@ -874,7 +941,7 @@ static void aspeed_vhub_reset_hold(Object *obj, ResetType type)
         s->epn[i].desc_off = 0;
     }
     for (i = 0; i <= ASPEED_VHUB_MAX_PORTS; i++) {
-        s->ep0[i].packet = NULL;
+        s->ep0[i] = (AspeedVHubEp0) { 0 };
     }
 
     /*
@@ -943,6 +1010,7 @@ static void aspeed_vhub_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
+    ASPEED_VHUB_CLASS(klass)->dma_mask = 0x7fffffff;
     dc->desc = "ASPEED USB virtual hub";
     dc->realize = aspeed_vhub_realize;
     dc->vmsd = &vmstate_aspeed_vhub;
@@ -958,6 +1026,14 @@ static void aspeed_vhub_ast2500_class_init(ObjectClass *klass,
     k->num_ports = 5;
     k->num_epns = 15;
     k->mmio_size = 0x300;
+}
+
+static void aspeed_vhub_ast2400_class_init(ObjectClass *klass,
+                                           const void *data)
+{
+    /* Same five-port layout, but DRAM starts at 0x40000000. */
+    aspeed_vhub_ast2500_class_init(klass, data);
+    ASPEED_VHUB_CLASS(klass)->dma_mask = 0x3fffffff;
 }
 
 static void aspeed_vhub_ast2600_class_init(ObjectClass *klass,
@@ -1252,7 +1328,7 @@ static void aspeed_vhub_port_handle_data(USBDevice *udev, USBPacket *p)
         p->status = USB_RET_STALL;
         return;
     }
-    if (!aspeed_vhub_epn_ready(&s->epn[i])) {
+    if (!aspeed_vhub_epn_ready(s, &s->epn[i])) {
         /*
          * Park rather than NAK: a NAK makes the host retry slowly, and the
          * guest's kick completes the packet as soon as data is there.
@@ -1321,6 +1397,11 @@ static const TypeInfo aspeed_vhub_types[] = {
         .class_size    = sizeof(AspeedVHubClass),
         .class_init    = aspeed_vhub_class_init,
         .abstract      = true,
+    },
+    {
+        .name          = TYPE_ASPEED_VHUB_AST2400,
+        .parent        = TYPE_ASPEED_VHUB,
+        .class_init    = aspeed_vhub_ast2400_class_init,
     },
     {
         .name          = TYPE_ASPEED_VHUB_AST2500,

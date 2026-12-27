@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from bridge import command, publish
+from bridge import command, publish, qmp_session
 from live import guest_ready, running, wait_until
 from x10 import launch
 
@@ -61,11 +61,7 @@ def connect(stack, vm, path):
     sock = stack.enter_context(socket.socket(socket.AF_UNIX))
     sock.settimeout(5)
     sock.connect(str(path))
-    stream = stack.enter_context(sock.makefile("rwb"))
-    if "QMP" not in json.loads(stream.readline()):
-        raise RuntimeError("Missing QMP greeting")
-    command(stream, "qmp_capabilities")
-    return stream
+    return stack.enter_context(qmp_session(sock))
 
 
 def blank(work):

@@ -3,6 +3,7 @@
 """Publish the x86 guest's visible display as atomic 640x480 RGB frames."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,23 @@ import tempfile
 import time
 
 
+@contextmanager
+def qmp_session(sock):
+    # Buffer reads only. If the guest exits during a screendump, closing
+    # a buffered writer would retry the failed write during cleanup.
+    with sock.makefile("rb") as reader:
+        if "QMP" not in json.loads(reader.readline()):
+            raise RuntimeError("Missing QMP greeting")
+        stream = (sock, reader)
+        command(stream, "qmp_capabilities")
+        yield stream
+
+
 def command(stream, name, **args):
-    stream.write(json.dumps({"execute": name, "arguments": args}).encode() + b"\n")
-    stream.flush()
+    sock, reader = stream
+    sock.sendall(json.dumps({"execute": name, "arguments": args}).encode() + b"\n")
     while True:
-        reply = json.loads(stream.readline())
+        reply = json.loads(reader.readline())
         if "error" in reply:
             raise RuntimeError(reply["error"])
         if "return" in reply:
@@ -57,10 +70,7 @@ def main():
         with socket.socket(socket.AF_UNIX) as sock:
             sock.settimeout(10)
             sock.connect(args.qmp)
-            with sock.makefile("rwb") as stream:
-                if "QMP" not in json.loads(stream.readline()):
-                    raise RuntimeError("Missing QMP greeting")
-                command(stream, "qmp_capabilities")
+            with qmp_session(sock) as stream:
                 while True:
                     publish(stream, Path(tmp), args.output)
                     time.sleep(0.1)

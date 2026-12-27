@@ -4,7 +4,6 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
-import json
 from pathlib import Path
 import socket
 import struct
@@ -13,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from bridge import command, publish
+from bridge import command, publish, qmp_session
 from x10 import launch
 
 
@@ -164,10 +163,7 @@ def main():
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.settimeout(10)
                 sock.connect(str(work / "qmp"))
-                with sock.makefile("rwb") as stream:
-                    if "QMP" not in json.loads(stream.readline()):
-                        raise RuntimeError("Missing QMP greeting")
-                    command(stream, "qmp_capabilities")
+                with qmp_session(sock) as stream:
                     check(args, work, host, stream)
 
 

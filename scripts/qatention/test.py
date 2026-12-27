@@ -13,7 +13,7 @@ import time
 
 from asus import enable_dhcp
 from asus_io import AsusButtons, PORTS
-from bridge import scale
+from bridge import command, qmp_session, scale
 from power import BUTTON, RESET, Buttons, computer, connect, power_link
 from x10 import export_ports, usb_devices
 
@@ -320,7 +320,24 @@ def usb(build, work):
     print("PASS x86 xHCI to AST2400 USB hub reset over usbredir")
 
 
+def qmp_shutdown():
+    client, server = socket.socketpair()
+    with client, server:
+        server.sendall(b'{"QMP":{}}\n{"return":{}}\n')
+        with qmp_session(client) as stream:
+            assert b"qmp_capabilities" in server.recv(1024)
+            server.close()
+            try:
+                command(stream, "screendump")
+            except BrokenPipeError:
+                pass  # The power loop handles the failed command once.
+            else:
+                raise AssertionError("Expected a closed QMP socket")
+    print("PASS QMP disconnect during screendump and clean shutdown")
+
+
 def main():
+    qmp_shutdown()
     build = Path(sys.argv[1]).resolve()
     for model, rev in (("ast2400", 0x30), ("ast2600", 0x52), ("ast2700", 0x72)):
         pci(build / "qemu-system-x86_64", model, rev)

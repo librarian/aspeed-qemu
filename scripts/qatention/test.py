@@ -267,20 +267,26 @@ def supermicro_board(build, work):
 
         def sample(pins, now):
             cmd(f"writel 0x1e780020 {pins << 24:#x}")
-            return buttons.sample(buttons.read(gpio), True, now)
+            powered = bool(cmd("readl 0x1e780020") & 4)
+            return buttons.sample(buttons.read(gpio), powered, now)
 
         idle = BUTTON | RESET
+        command(gpio, "qom-set", path="/machine/soc/gpio",
+                property=buttons.power_good, value=False)
+        assert not cmd("readl 0x1e780020") & 4
         assert sample(idle, 0) is None
-        assert sample(BUTTON, 1) == "reset"
-        assert sample(idle, 2) is None
-        assert sample(RESET, 3) is None
-        assert sample(idle, 4) == "acpi"
-        assert sample(RESET, 5) is None
-        assert sample(idle, 12) == "off"
+        assert sample(RESET, 1) is None
+        assert sample(idle, 2) == "on"
         command(gpio, "qom-set", path="/machine/soc/gpio",
                 property=buttons.power_good, value=True)
         assert cmd("readl 0x1e780020") & 4
-    print("PASS Supermicro AST2600 power, reset and E2 feedback")
+        assert sample(BUTTON, 3) == "reset"
+        assert sample(idle, 4) is None
+        assert sample(RESET, 5) is None
+        assert sample(idle, 6) == "acpi"
+        assert sample(RESET, 7) is None
+        assert sample(idle, 14) == "off"
+    print("PASS Supermicro AST2600 standby, power-on, reset and E2 feedback")
 
 
 def asus_board(build, work):

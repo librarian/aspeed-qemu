@@ -120,9 +120,10 @@ def verify(work, tick, client, digest, supermicro):
                 return pid
         raise TimeoutError(message)
 
-    if not supermicro:
-        check("standby", 0, 0)
-        send("1")
+    check("standby", 0, 0)
+    if supermicro:
+        check("iKVM standby screen", 0, 0, video="standby-frame")
+    send("1")
     devices = ("READY keyboard", "READY mouse", "READY power")
     pid = check("Linux boot and USB enumeration", 1, 1, *devices)
     if supermicro:
@@ -162,19 +163,7 @@ def test_io(args, work, gpio, auth, boot, digest, ports, buttons, *, supermicro=
     if supermicro:
         cmd.append("--supermicro")
     pc = computer(args.binaries, args.accel, boot, ports=ports, vga="ast2600")
-    with power_link(work, gpio, pc, buttons=buttons, initially_on=supermicro) as tick:
-        if supermicro:
-            # Opening the first viewer in standby can drop the WebSocket on
-            # first power-up. Start with live VGA, then exercise both cold boots.
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
-                if not tick():
-                    raise RuntimeError("Host exited before boot")
-                serial = work / "serial"
-                if serial.exists() and "LINUX_BOOT" in serial.read_text(errors="replace"):
-                    break
-            else:
-                raise TimeoutError("Initial host boot")
+    with power_link(work, gpio, pc, buttons=buttons) as tick:
         with (work / "status").open("w") as out, running(subprocess.Popen(
                 cmd, cwd=work, text=True,
                 stdin=subprocess.PIPE, stdout=out)) as client:

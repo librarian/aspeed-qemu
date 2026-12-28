@@ -154,9 +154,15 @@ restricted networking and forwards HTTPS to loopback port 39443. The
 client uses the factory login and accepts the self-signed certificate
 only in this loopback test mode. Never point it at a live controller.
 
-The PC is already running at first login. Subsequent power cycles use H2,
-with power good on E2 and reset on H3. USB hub ports 1 and 3 carry composite HID and the virtual CD.
-The guest paints the console green at boot and blue on Space release.
+The PC starts off. Before sending power-on, the client verifies standby
+and decodes the BMC's 800x600 screen. It pauses further frame requests
+during the first power transition because polling the standby image
+can disconnect the emulated viewer. The same session resumes video when
+the BMC reports power on. Reconnect is disabled throughout the test.
+
+Power cycles use H2, with power good on E2 and reset on H3. USB hub
+ports 1 and 3 carry composite HID and the virtual CD. The guest paints
+the 640x480 console green at boot and blue on Space release.
 The test requires both colors over iKVM, keyboard and mouse events,
 the correct ISO contents and removal, reset, ACPI shutdown, forced
 power-off, cold boot and logout.

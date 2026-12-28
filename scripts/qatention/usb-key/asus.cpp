@@ -33,6 +33,7 @@ int main(int argc, char **argv)
 
     aten::Media media;
     aten::Session session;
+    bool standbyFrame = false;
     bool connected = false;
     int previous = -1;
     bool loggedOut = false;
@@ -41,7 +42,18 @@ int main(int argc, char **argv)
                      [&](int, bool ok) { loggedOut = ok; });
     QObject::connect(&session, &aten::Session::frameReady, &app,
                      [&](const QImage &frame) {
-        if (!smci || blue || frame.size() != QSize(640, 480)) {
+        if (!smci || blue) {
+            return;
+        }
+        // Keep the first standby image on screen. Polling the splash during
+        // the first switch to live VGA can close the emulated BMC's viewer.
+        if (!standbyFrame && frame.size() == QSize(800, 600)) {
+            standbyFrame = true;
+            session.setStreaming(false, 100, 5);
+            std::cout << "standby-frame" << std::endl;
+            return;
+        }
+        if (frame.size() != QSize(640, 480)) {
             return;
         }
         // The guest clears the VGA console twice. Ignore the text cursor.
@@ -69,6 +81,9 @@ int main(int argc, char **argv)
             int state = session.hostPower();
             if (state != previous) {
                 previous = state;
+                if (standbyFrame && !green && state == 1) {
+                    session.setStreaming(true, 100, 5);
+                }
                 std::cout << "state " << state << std::endl;
             }
         }

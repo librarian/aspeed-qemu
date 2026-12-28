@@ -105,8 +105,7 @@ def board(work, binaries, image, accel, boot, media=False):
 
 
 @contextmanager
-def power_link(work, gpio, args, clock=time.monotonic, *,
-               buttons=None, initially_on=False):
+def power_link(work, gpio, args, clock=time.monotonic, *, buttons=None):
     with ExitStack() as pc:
         if buttons is None:
             buttons = Buttons()
@@ -124,14 +123,14 @@ def power_link(work, gpio, args, clock=time.monotonic, *,
             blank(work)
             power_good(False)
 
-        def tick(start=False):
+        def tick():
             nonlocal host, monitor, frame
             if host and host.poll() is not None:
                 stop()
             pins = buttons.read(gpio)
             now = clock()
             action = buttons.sample(pins, host is not None, now)
-            if start or action == "on":
+            if action == "on":
                 path = work / "pc.qmp"
                 path.unlink(missing_ok=True)
                 host = pc.enter_context(running(subprocess.Popen(
@@ -158,7 +157,7 @@ def power_link(work, gpio, args, clock=time.monotonic, *,
             return host.pid if host else None
 
         power_good(False)
-        tick(initially_on)
+        tick()
         yield tick
 
 

@@ -17,6 +17,10 @@ def prepare(image, destination):
     data = bytearray(image.read_bytes())
     if hashlib.sha256(data).hexdigest() != IMAGE_SHA256:
         raise ValueError("Expected the X10 AST2400 C001MS 4.07 STD raw image")
+    write_flash(data, destination)
+
+
+def write_flash(data, destination):
     # Equivalent to mkenvimage -s 65536. Only the private copy is changed.
     values = [
         "bootargs=", "bootcmd=bootm 21400000", "bootdelay=3", "baudrate=115200",
@@ -62,11 +66,18 @@ def export_ports(ports):
 
 
 def launch(binaries, image, source, work, usb=None, media=None, qmp=False):
-    forward = ("hostfwd=tcp:127.0.0.1:38443-:443,"
-               "hostfwd=tcp:127.0.0.1:5900-:5900")
-    if media:
-        forward += f",hostfwd=tcp:127.0.0.1:{MEDIA_PORT}-:623"
     prepare(image, work / "flash.bin")
+    return launch_prepared(binaries, source, work, usb, media, qmp)
+
+
+def launch_prepared(binaries, source, work, usb, media, qmp, port=38443, *,
+                    private_share=False):
+    forward = (f"hostfwd=tcp:127.0.0.1:{port}-:443,"
+               "hostfwd=tcp:127.0.0.1:5900-:5900")
+    if media and not private_share:
+        forward += f",hostfwd=tcp:127.0.0.1:{MEDIA_PORT}-:623"
+    if not private_share:
+        forward = "restrict=on," + forward
     return subprocess.Popen([
         binaries / "qemu-system-arm",
         "-M", "supermicrox11-bmc,video-source=" + str(source).replace(",", ",,"),
@@ -77,7 +88,7 @@ def launch(binaries, image, source, work, usb=None, media=None, qmp=False):
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-drive", "file=flash.bin,format=raw,if=mtd,snapshot=on",
         "-nic", "user,id=first,restrict=on",
-        "-nic", "user,id=second,net=10.0.3.0/24,restrict=on," + forward,
+        "-nic", "user,id=second,net=10.0.3.0/24," + forward,
     ], cwd=work, stdin=subprocess.DEVNULL)
 
 

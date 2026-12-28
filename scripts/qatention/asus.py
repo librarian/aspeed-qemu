@@ -45,8 +45,14 @@ def enable_dhcp(stream):
             property="gpio18D4", value=True)
 
 
-def launch(binaries, work, address, port, source, devices=()):
+def launch(binaries, work, address, port, source, devices=(), *,
+           flash_model=None, dedicated_only=False):
     machine = "ast2600-evb"
+    # X14 bonds its dedicated and shared interfaces. Keep the second MAC
+    # off SLIRP so it cannot acquire the lease intended for the first.
+    secondary = "hubport,hubid=1" if dedicated_only else "user,restrict=on,net=10.0.3.0/24"
+    if flash_model:
+        machine += ",fmc-model=" + flash_model
     if source:
         machine += ",video-source=" + str(source).replace(",", ",,")
     return subprocess.Popen([
@@ -57,7 +63,7 @@ def launch(binaries, work, address, port, source, devices=()):
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-drive", "file=flash.bin,format=raw,if=mtd,snapshot=on",
         "-nic", f"user,restrict=on,hostfwd=tcp:{address}:{port}-:443",
-        "-nic", "user,restrict=on,net=10.0.3.0/24",
+        "-nic", secondary,
         "-nic", "user,restrict=on,net=10.0.4.0/24",
         "-nic", "user,restrict=on,net=10.0.5.0/24",
     ], cwd=work, stdin=subprocess.DEVNULL)

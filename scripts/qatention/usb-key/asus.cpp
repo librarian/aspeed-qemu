@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* Exercise QATENtion's controls in the isolated AST2600 lab. */
+/* Exercise QATENtion's controls in the isolated ASPEED lab. */
 #include "core/media.h"
 #include "core/session.h"
 
@@ -36,6 +36,7 @@ int main(int argc, char **argv)
     bool standbyFrame = false;
     bool connected = false;
     int previous = -1;
+    QString shareStatus;
     bool loggedOut = false;
     bool green = false, blue = false;
     QObject::connect(&session, &aten::Session::logoutResult, &app,
@@ -75,9 +76,13 @@ int main(int argc, char **argv)
         if (connected && !session.connected()) {
             app.exit(1);
         }
-        if (session.powerControls() && session.atenControls() == smci &&
-            session.webMedia()) {
+        if (session.powerControls() && session.webMedia() &&
+            session.supermicroConsole() == smci) {
             connected = true;
+            if (session.sharedIsoControls() && shareStatus != session.sharedIsoStatus()) {
+                shareStatus = session.sharedIsoStatus();
+                std::cout << shareStatus.toStdString() << std::endl;
+            }
             int state = session.hostPower();
             if (state != previous) {
                 previous = state;
@@ -105,6 +110,9 @@ int main(int argc, char **argv)
         } else if (line == "move" || line == "click" || line == "up") {
             session.pointer(line == "move" ? 100 : 320, line == "move" ? 80 : 240,
                             line == "click" ? 1 : 0);
+        } else if ((line == "mount" || line == "unmount") &&
+                   session.sharedIsoControls()) {
+            session.setSharedIsoMounted(line == "mount");
         } else if (line == "mount" && session.mediaControls()) {
             session.mountMedia(media, "test.iso");
         } else if (line == "unmount") {

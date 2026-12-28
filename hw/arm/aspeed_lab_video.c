@@ -7,11 +7,17 @@
 #include "qapi/error.h"
 #include "aspeed_lab_video.h"
 #include "hw/core/irq.h"
+#include "hw/misc/unimp.h"
+#include "hw/misc/aspeed_scu.h"
 #include "migration/blocker.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
 #include "system/reset.h"
 #include "aspeed_ast2400_video.h"
+
+#ifdef CONFIG_ASPEED_LAB_JPEG
+#include <jpeglib.h>
+#endif
 
 enum {
     VE_SEQ = 0x004,
@@ -23,6 +29,7 @@ enum {
     VE_WORDS = 0x070,
     VE_BLOCKS = 0x074,
     VE_END = 0x078,
+    VE_JPEG_SIZE = 0x084,
     VE_IRQ_ENABLE = 0x304,
     VE_IRQ_STATUS = 0x308,
     VE_MEM_START = 0x310,
@@ -55,6 +62,41 @@ static bool video_load(AspeedLabMachine *s)
     return ok;
 }
 
+static size_t video_jpeg(AspeedLabMachine *s)
+{
+#ifdef CONFIG_ASPEED_LAB_JPEG
+    struct jpeg_compress_struct c;
+    struct jpeg_error_mgr err;
+    unsigned long len = 0;
+    unsigned char *data = NULL;
+
+    c.err = jpeg_std_error(&err);
+    jpeg_create_compress(&c);
+    jpeg_mem_dest(&c, &data, &len);
+    c.image_width = VE_WIDTH;
+    c.image_height = VE_HEIGHT;
+    c.input_components = 3;
+    c.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&c);
+    jpeg_start_compress(&c, TRUE);
+    while (c.next_scanline < c.image_height) {
+        JSAMPROW row = s->pixels + c.next_scanline * VE_WIDTH * 3;
+        jpeg_write_scanlines(&c, &row, 1);
+    }
+    jpeg_finish_compress(&c);
+    jpeg_destroy_compress(&c);
+    if (len <= VE_MAX_STREAM) {
+        memcpy(s->encoded, data, len);
+    } else {
+        len = 0;
+    }
+    free(data);
+    return len;
+#else
+    return 0;
+#endif
+}
+
 static void video_encode(AspeedLabMachine *s)
 {
     MemoryRegion *ram = s->parent.soc->dram_mr;
@@ -69,6 +111,7 @@ static void video_encode(AspeedLabMachine *s)
     REG(s, VE_WORDS) = 0;
     REG(s, VE_BLOCKS) = 0;
     REG(s, VE_END) = 0;
+    REG(s, VE_JPEG_SIZE) = 0;
     if (REG(s, VE_CAP_WINDOW) != VE_SIZE || REG(s, VE_COMP_WINDOW) != VE_SIZE ||
         !video_load(s)) {
         return;
@@ -89,7 +132,11 @@ static void video_encode(AspeedLabMachine *s)
         }
         end = MIN(end, REG(s, VE_MEM_END));
     }
-    len = ast2400_encode_frame(s->pixels, s->encoded, quality, yuv420);
+    if (s->ast2600 && (REG(s, VE_SEQ) & BIT(13))) {
+        len = video_jpeg(s);
+    } else {
+        len = ast2400_encode_frame(s->pixels, s->encoded, quality, yuv420);
+    }
     if (!len || len > limit || (uint64_t)dst + len > end) {
         return;
     }
@@ -100,6 +147,9 @@ static void video_encode(AspeedLabMachine *s)
     REG(s, VE_WORDS) = len / 4;
     REG(s, VE_BLOCKS) = (VE_WIDTH * VE_HEIGHT / (yuv420 ? 256 : 64)) << 16;
     REG(s, VE_END) = len;
+    if (s->ast2600) {
+        REG(s, VE_JPEG_SIZE) = len;
+    }
 }
 
 static void video_done(void *opaque)
@@ -226,6 +276,10 @@ static void aspeed_lab_init(MachineState *machine)
     error_setg(&s->blocker, "ASPEED video-source uses external frames");
     migrate_add_blocker(&s->blocker, &error_fatal);
     if (s->ast2600) {
+        /* X14 U-Boot writes the SCU base to the unlock key as an
+         * address. Consume that stray write without changing the SCU. */
+        create_unimplemented_device("aspeed.scu-key-write",
+                                    ASPEED_SCU_PROT_KEY, 4);
         s->irq = qdev_get_gpio_in(DEVICE(&ASPEED2600_SOC(soc)->a7mpcore), 7);
     } else {
         /* Mirror the top 64 MiB for the X10 video driver's low CPU mappings. */

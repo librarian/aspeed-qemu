@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""QATENtion input, media and power checks shared by AST2600 boards."""
+"""QATENtion input, media and power checks shared by ASPEED boards."""
 
 import hashlib
 import os
@@ -21,23 +21,23 @@ watch_input() {
             power:1:116:1) echo ACPI_POWER_BUTTON; poweroff -f ;;
             keyboard:1:57:1) echo SPACE_DOWN ;;
             keyboard:1:57:0) echo SPACE_UP
-                if [ "$board" = smci ]; then printf '\033[44m\033[2J' > /dev/tty0; fi ;;
+                if [ "$board" != asus ]; then printf '\033[44m\033[2J' > /dev/tty0; fi ;;
             mouse:3:0:*|mouse:3:1:*) echo "MOUSE_AXIS $2 $3" ;;
             mouse:1:272:1) echo LEFT_DOWN ;;
             mouse:1:272:0) echo LEFT_UP ;;
         esac
     done
 }
-if [ "$board" = smci ]; then printf '\033[42m\033[2J' > /dev/tty0; fi
+if [ "$board" != asus ]; then printf '\033[42m\033[2J' > /dev/tty0; fi
 echo LINUX_BOOT
-while [ ! -f /dev/keyboard ] || [ ! -f /dev/mouse ] || [ ! -f /dev/power ]; do
+while [ ! -f /dev/power ] || [ ! -f /dev/keyboard ] || [ ! -f /dev/mouse ]; do
     for event in /sys/class/input/event*; do
         [ -f "$event/device/name" ] || continue
         case "$(cat "$event/device/name")" in
             "Power Button") name=power ;;
             *"Virtual Keyboard Gadget") name=keyboard ;;
             *"Virtual Mouse Gadget") name=mouse ;;
-            *"SMCI HID KM")
+            *"SMCI HID KM"|"HID 0557:2419"|*"virtual_input")
                 if [ -e "$event/device/mouse0" ]; then name=mouse; else name=keyboard; fi ;;
             *) continue ;;
         esac
@@ -53,7 +53,7 @@ while true; do
         [ -r "$drive/device/vendor" ] || continue
         read -r vendor < "$drive/device/vendor"
         read -r model < "$drive/device/model"
-        if [ "$board" = smci ]; then
+        if [ "$board" != asus ]; then
             [ "$vendor" != QEMU ] || continue
         else
             [ "$vendor" = AMI ] && [ "$model" = "Virtual CDROM0" ] || continue
@@ -89,7 +89,7 @@ def linux(args, work, *, supermicro=False):
     return boot, hashlib.sha256(payload).hexdigest()
 
 
-def verify(work, tick, client, digest, supermicro):
+def verify(work, tick, client, digest, supermicro, board):
     serial = work / "serial"
     status = work / "status"
 
@@ -97,7 +97,7 @@ def verify(work, tick, client, digest, supermicro):
         client.stdin.write(action + "\n")
         client.stdin.flush()
 
-    def check(message, state, boots, *markers, acpi=0, same=None, timeout=90, video=None):
+    def check(message, state, boots, *markers, acpi=0, same=None, timeout=90, report=None):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             pid = tick()
@@ -109,7 +109,7 @@ def verify(work, tick, client, digest, supermicro):
             reports = status.read_text().splitlines()
             states = [line for line in reports if line.startswith("state ")]
             if (states[-1:] == [f"state {state}"] and bool(pid) == bool(state)
-                    and (not video or video in reports)
+                    and (not report or report in reports)
                     and log.count("LINUX_BOOT") == boots
                     and log.count("ACPI_POWER_BUTTON") == acpi
                     and all(marker in log.rsplit("LINUX_BOOT", 1)[-1]
@@ -121,21 +121,24 @@ def verify(work, tick, client, digest, supermicro):
         raise TimeoutError(message)
 
     check("standby", 0, 0)
-    if supermicro:
-        check("iKVM standby screen", 0, 0, video="standby-frame")
+    if supermicro and board != "X11":
+        check("iKVM standby screen", 0, 0, report="standby-frame")
     send("1")
     devices = ("READY keyboard", "READY mouse", "READY power")
     pid = check("Linux boot and USB enumeration", 1, 1, *devices)
     if supermicro:
-        check("iKVM green Linux console", 1, 1, video="green")
+        check("iKVM green Linux console", 1, 1, report="green")
     send("press")
     check("USB Space press", 1, 1, "SPACE_DOWN")
     send("release")
     check("USB Space release", 1, 1, "SPACE_UP")
     if supermicro:
-        check("iKVM blue console after Space", 1, 1, video="blue")
+        check("iKVM blue console after Space", 1, 1, report="blue")
     send("move")
+    # OpenBMC scales the RFB pixel position directly to the HID range.
     x, y = (5120, 5456) if supermicro else (5127, 5472)
+    if board == "X14":
+        x, y = 5120, 5461
     check("USB absolute mouse motion", 1, 1, f"MOUSE_AXIS 0 {x}", f"MOUSE_AXIS 1 {y}")
     send("click")
     check("USB left button down", 1, 1, "LEFT_DOWN")
@@ -143,11 +146,13 @@ def verify(work, tick, client, digest, supermicro):
     check("USB left button up", 1, 1, "LEFT_UP")
     send("mount")
     check("virtual CD-ROM payload SHA-256", 1, 1, "READ_DONE",
-          digest + "  /media/verify.bin", timeout=120)
+          digest + "  /media/verify.bin", timeout=120,
+          report="BMC share mounted" if board == "X11" else None)
     send("unmount")
-    check("virtual CD-ROM removal", 1, 1, "CD_REMOVED")
+    check("virtual CD-ROM removal", 1, 1, "CD_REMOVED",
+          report="BMC share ejected" if board == "X11" else None)
     send("2")
-    check("reset and USB re-enumeration", 1, 2, *devices, same=pid)
+    check("reset and Linux reboot", 1, 2, *devices, same=pid)
     send("3")
     check("ACPI shutdown", 0, 2, acpi=1)
     send("1")
@@ -162,16 +167,18 @@ def test_io(args, work, gpio, auth, boot, digest, ports, buttons, *, supermicro=
     cmd = [args.client.resolve(), str(args.port)]
     if supermicro:
         cmd.append("--supermicro")
-    pc = computer(args.binaries, args.accel, boot, ports=ports, vga="ast2600")
+    board = getattr(args, "board", "ASUS")
+    vga = "ast2400" if board == "X11" else "ast2600"
+    pc = computer(args.binaries, args.accel, boot, ports=ports, vga=vga)
     with power_link(work, gpio, pc, buttons=buttons) as tick:
         with (work / "status").open("w") as out, running(subprocess.Popen(
                 cmd, cwd=work, text=True,
                 stdin=subprocess.PIPE, stdout=out)) as client:
             client.stdin.write(auth)
             client.stdin.flush()
-            verify(work, tick, client, digest, supermicro)
+            verify(work, tick, client, digest, supermicro, board)
             client.stdin.close()
             if client.wait(timeout=12):
                 raise RuntimeError("QATENtion client shutdown failed")
             if supermicro:
-                print("PASS Redfish logout", flush=True)
+                print("PASS Supermicro logout", flush=True)

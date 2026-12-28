@@ -133,6 +133,48 @@ logging out before reconnecting.
 python3 scripts/qatention/asus_io.py build "$ASUS" --disk "$DISK" --accel kvm
 ```
 
+## Supermicro X11 and X14
+
+Use the client build and Linux guest dependencies described below for
+X12 and X13. Build QEMU with libjpeg development files installed and use
+a QATENtion checkout with CGI share controls and OpenBMC support. For X11,
+run as an unprivileged user with Linux user and network namespaces enabled.
+Install Samba (`smbd`), iproute2 (`ip`) and util-linux (`unshare`) on PATH.
+
+* X11SSL-F uses `X11SSL-F_3.7_AS1.82_SUM2.15.0-p1.zip`.
+* X14SAE-F uses `BMC_X14AST2600-C601MS_20260505_01.03.11.01_STDsph.zip`.
+
+```bash
+python3 scripts/qatention/supermicro.py build X11 "$X11_ZIP" \
+    --client build-key/asus-client --kernel "/boot/vmlinuz-$(uname -r)" \
+    --busybox /bin/busybox
+python3 scripts/qatention/supermicro.py build X14 "$X14_ZIP" \
+    --client build-key/asus-client --kernel "/boot/vmlinuz-$(uname -r)" \
+    --busybox /bin/busybox
+```
+
+X11 uses the 128 MiB AST2400 machine, disposable X10-style U-Boot
+network settings, C0 power feedback and E2/E3 buttons. The launcher puts
+both VMs, QATENtion and a temporary read-only Samba server in a new network
+namespace with only loopback. This confines SMB1, required by the firmware's
+CIFS client, to the test. Inside this namespace the BMC reaches the share
+through the slirp gateway at 10.0.3.2. The launcher configures the disposable
+BMC's CD-ROM path. QATENtion exercises the Java TLS rejection, HTML5 fallback
+and authenticated CGI share mount, status and eject commands. The viewer's
+`/vm` returns a console banner, so this path needs a BMC share.
+
+X14 uses the AST2600 EVB with 128 MiB SPI flash and the same power pins
+as X12. In lab mode QEMU absorbs the X14 bootloader's stray write to
+0x1688a8a8. OpenBMC uses the capture engine's JPEG mode. A private hub
+keeps the secondary management interface isolated. The virtual PC uses
+the NBD-backed CD on USB port 2 and the composite HID device on port 6.
+The USB network interface on port 1 stays disconnected.
+
+Both tests require Space press and release, a blue screen on release,
+absolute mouse motion and clicks, a matching SHA-256 digest read from the
+CD inside Linux, removal, reset, ACPI shutdown, forced off, cold boots and
+logout.
+
 ## Supermicro X12 and X13 on the AST2600 EVB
 
 Use the same Linux guest dependencies and client build as the ASUS I/O
@@ -385,7 +427,8 @@ test in CI drives the AST2400 GPIO registers directly with a TCG PC.
   and keep the original stub when the property is absent.
 * The encoder emits full ASPEED DCT frames with approximate quantization,
   luma detail and averaged chroma. It omits hardware scaling, differential
-  updates, HQ refinement, standard JPEG mode and precise hardware timing.
+  updates, HQ refinement and precise hardware timing. The AST2600
+  baseline JPEG path uses libjpeg with fixed settings for OpenBMC.
   Other firmware, resolutions and SoCs have not been validated.
 * USB input travels through the firmware, the ASPEED virtual hub, usbredir
   sockets and the x86 xHCI controller. Virtual media uses its own socket.

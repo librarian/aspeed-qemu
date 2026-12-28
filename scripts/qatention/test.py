@@ -15,7 +15,7 @@ from asus import enable_dhcp
 from asus_io import AsusButtons, PORTS
 from bridge import command, qmp_session, scale
 from power import BUTTON, RESET, Buttons, computer, connect, power_link
-from supermicro import SupermicroButtons, prepare
+from supermicro import IMAGES, SupermicroButtons, prepare
 from x10 import export_ports, usb_devices
 
 
@@ -106,10 +106,10 @@ def asus(binary, work):
         cmd("writel 0x1e700058 0x1f")
         cmd("writel 0x1e700060 0x3dc92502")
 
-        def capture(address):
+        def capture(address, mode=0):
             cmd(f"writel 0x1e700054 {address:#x}")
-            cmd("writel 0x1e700004 0x500a1")
-            cmd("writel 0x1e700004 0x500b3")
+            cmd(f"writel 0x1e700004 {0x500a1 | mode:#x}")
+            cmd(f"writel 0x1e700004 {0x500b3 | mode:#x}")
             cmd("clock_step 40000000")
             assert cmd("readl 0x1e700308") == 10
             cmd("writel 0x1e700308 10")
@@ -122,6 +122,15 @@ def asus(binary, work):
         assert green and green != cmd("read 0xb2384000 32")
         for invalid in [0x32384000, 0x7ffffffc, 0xbffffffc, 0xfffffffc]:
             assert not capture(invalid)
+        # X14 requests baseline JPEG and reads a byte count at VE+0x84.
+        assert capture(0xb2384000, 1 << 13)
+        size = cmd("readl 0x1e700084")
+        assert 100 < size <= 1024 * 1024
+        assert cmd("readw 0xb2384000") == 0xd8ff
+        assert cmd(f"readw {0xb2384000 + size - 2:#x}") == 0xd9ff
+        assert not capture(0xbffffffc, 1 << 13)
+        assert not cmd("readl 0x1e700084")
+    print("PASS AST2600 JPEG capture, size and DMA limits")
     print("PASS AST2600 DHCP jumper, IRQ, capture, frame change and DMA limits")
 
 
@@ -253,7 +262,7 @@ def power(build, work):
 def supermicro_board(build, work):
     archive = work / "invalid.zip"
     archive.write_bytes(b"invalid")
-    for board in ("X12", "X13"):
+    for board in IMAGES:
         try:
             prepare(board, archive, work / "unused.bin")
         except ValueError as error:

@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -eu
+pkg-config --exists libjpeg || { echo "Install libjpeg development files for X14" >&2; exit 1; }
 src=$(cd "$(dirname "$0")/../.." && pwd)
 build=${1:-"$src/build-qatention"}
 mkdir -p "$build"
